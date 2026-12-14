@@ -34,7 +34,7 @@ jobs:
           appver="$(python3 -c 'from postcast import __version__; print(__version__)')"
           test "${GITHUB_REF_NAME#v}" = "$PKGVER"
           test "$PKGVER" = "$appver"
-          test "$(git rev-parse HEAD)" = "$(git rev-list -n1 "$GITHUB_REF_NAME")"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Install pmbootstrap + build toolchain (native aarch64 via qemu-user)
         run: |
@@ -112,7 +112,7 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           awk -v ver="$version" '
-            $0 == "## [" ver "]" { capture = 1; next }
+            index($0, "## [" ver "]") == 1 { capture = 1; next }
             /^## \[/ { capture = 0 }
             capture { print }
           ' CHANGELOG.md | sed -e 's/^### /## /' > release-notes.md

@@ -23,6 +23,7 @@ Issues = "https://github.com/jbriones95/linux-podcast/issues"
 
 [project.scripts]
 postcast = "postcast.__main__:main"
+postcast-refresh = "postcast.refresh:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "postcast.__version__"}
@@ -38,3 +39,4 @@ packages = [
 "share/metainfo" = ["data/io.postcast.Postcast.metainfo.xml"]
 "share/icons/hicolor/scalable/apps" = ["data/io.postcast.Postcast.svg"]
 "share/licenses/postcast" = ["LICENSE"]
+"lib/systemd/user" = ["data/io.postcast.refresh.service", "data/io.postcast.refresh.timer"]

@@ -41,6 +41,17 @@ LAUNCH
 		"$pkgdir/usr/share/icons/hicolor/scalable/apps/io.postcast.Postcast.svg"
 	install -Dm644 "$builddir/LICENSE" \
 		"$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+	install -Dm755 /dev/stdin "$pkgdir/usr/bin/postcast-refresh" <<'LAUNCH'
+#!/usr/bin/python3
+from postcast.refresh import main
+import sys
+
+sys.exit(main())
+LAUNCH
+	install -Dm644 "$builddir/data/io.postcast.refresh.service" \
+		"$pkgdir/usr/lib/systemd/user/io.postcast.refresh.service"
+	install -Dm644 "$builddir/data/io.postcast.refresh.timer" \
+		"$pkgdir/usr/lib/systemd/user/io.postcast.refresh.timer"
 }
 
 sha512sums="

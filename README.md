@@ -12,7 +12,7 @@ Built with Python + GObject/Gtk, Libadwaita, and GStreamer.
 
 ## Features
 
-- Subscribe to podcasts by RSS/Atom feed URL
+- Subscribe to podcasts by RSS/Atom feed URL, or by podcast homepage URL (feed autodiscovery)
 - Search the iTunes podcast directory and subscribe from results
 - Stream episodes over the network or download them for offline listening
 - Resume playback where you left off, per episode
@@ -24,7 +24,7 @@ Built with Python + GObject/Gtk, Libadwaita, and GStreamer.
 - Delete individual downloaded episodes
 - Persistent cross-podcast playback queue
 - Resumable downloads with retry and storage checks
-- Feed refresh on launch and every 30 minutes while the app is running, with new-episode notifications
+- Feed refresh on launch and every 30 minutes while the app is running, with new-episode notifications; optional headless refresh timer for when the app is closed (see below)
 - OPML subscription backup and restore
 - Listening statistics
 - MPRIS controls for media keys, headsets, and Phosh
@@ -94,6 +94,16 @@ The GitHub release workflow (`.github/workflows/build.yml`) performs the same
 steps on a `v*` tag and publishes a **draft** release with the apk and
 `SHA256SUMS`; review the draft, smoke-test the apk, then publish it.
 Everyday pushes and PRs run the test workflow (`.github/workflows/tests.yml`).
+
+## Background refresh (optional)
+
+The apk ships a headless refresh command and systemd user timer so feeds also
+refresh while Postcast is closed:
+
+```sh
+postcast-refresh                              # refresh all feeds once
+systemctl --user enable --now io.postcast.refresh.timer
+```
 
 ## Data locations
 

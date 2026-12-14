@@ -1,12 +1,16 @@
 import calendar
 import html
+import logging
 import re
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from .config import USER_AGENT
-from .netfetch import fetch_bytes, is_http_url
+from .netfetch import fetch_bytes, is_http_url, redact_url
+
+logger = logging.getLogger(__name__)
 
 MAX_FEED_BYTES = 10 * 1024 * 1024
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".flac"}
@@ -235,3 +239,72 @@ def fetch_feed(feed_url):
             ),
         })
     return podcast, episodes
+
+
+_FEED_LINK_TYPES = ("rss", "atom", "feed+json", "json+feed")
+
+
+class _FeedLinkParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hrefs = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "link":
+            return
+        values = dict(attrs)
+        rel_tokens = (values.get("rel") or "").lower().split()
+        link_type = (values.get("type") or "").lower()
+        href = (values.get("href") or "").strip()
+        if (
+            href
+            and "alternate" in rel_tokens
+            and any(kind in link_type for kind in _FEED_LINK_TYPES)
+        ):
+            self.hrefs.append(href)
+
+
+def discover_feed_url(page_url, html_text):
+    """Find a feed URL advertised by a podcast homepage, or return ''."""
+    parser = _FeedLinkParser()
+    try:
+        parser.feed(html_text or "")
+    except Exception:
+        logger.debug("Could not parse homepage for feed discovery", exc_info=True)
+        return ""
+    for href in parser.hrefs:
+        candidate = urljoin(page_url, href)
+        try:
+            return normalize_feed_url(candidate)
+        except ValueError:
+            continue
+    return ""
+
+
+def fetch_feed_or_discover(feed_url):
+    """Fetch a feed directly, falling back to homepage autodiscovery.
+
+    The returned podcast's ``feed_url`` always points at the real feed so
+    later refreshes do not need discovery again.
+    """
+    try:
+        return fetch_feed(feed_url)
+    except FeedError as original:
+        if not is_http_url(feed_url):
+            raise
+        try:
+            page, final_url = fetch_bytes(
+                feed_url, 2 * 1024 * 1024, timeout=15,
+                headers={"User-Agent": USER_AGENT},
+            )
+        except Exception:
+            logger.debug(
+                "Feed discovery fetch failed for %s", redact_url(feed_url), exc_info=True
+            )
+            raise original from None
+        discovered = discover_feed_url(final_url, page.decode("utf-8", "replace"))
+        if not discovered or discovered == feed_url:
+            raise original
+        podcast, episodes = fetch_feed(discovered)
+        podcast["feed_url"] = discovered
+        return podcast, episodes

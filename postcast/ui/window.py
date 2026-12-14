@@ -7,7 +7,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, Gtk, GLib, Gio
 
-from ..feed import FeedError, fetch_feed, normalize_feed_url
+from ..feed import FeedError, fetch_feed, fetch_feed_or_discover, normalize_feed_url
 from ..interop import import_opml
 from ..sync import export_library, import_library
 from ..search import search_podcasts
@@ -329,7 +329,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         def work():
             try:
-                podcast, episodes = fetch_feed(feed_url)
+                podcast, episodes = fetch_feed_or_discover(feed_url)
             except FeedError as exc:
                 GLib.idle_add(
                     self._subscribe_done,

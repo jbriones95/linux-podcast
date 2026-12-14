@@ -1,12 +1,16 @@
 import importlib.util
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
 from pathlib import Path
 
 from postcast.feed import (
     _duration_to_seconds,
     _get_artwork,
+    discover_feed_url,
     fetch_feed,
+    fetch_feed_or_discover,
     normalize_feed_url,
     resolve_audio_url,
 )
@@ -161,6 +165,80 @@ class FeedTests(unittest.TestCase):
             _get_artwork({"image": {"href": "https://example.test/art.jpg"}}, "https://example.test/"),
             "https://example.test/art.jpg",
         )
+
+    def test_discover_feed_url_from_homepage_html(self):
+        page = """<html><head>
+        <link rel="stylesheet" href="/style.css">
+        <link rel="alternate" type="application/rss+xml" href="/feed.xml" title="RSS">
+        </head><body>Show</body></html>"""
+        self.assertEqual(
+            discover_feed_url("https://example.test/show", page),
+            "https://example.test/feed.xml",
+        )
+        page_atom = '<link rel="alternate" type="application/atom+xml" href="https://feeds.example.test/atom">'
+        self.assertEqual(
+            discover_feed_url("https://example.test/", page_atom),
+            "https://feeds.example.test/atom",
+        )
+        self.assertEqual(discover_feed_url("https://example.test/", "<p>no feed here</p>"), "")
+
+    def test_discover_feed_url_skips_invalid_candidates(self):
+        page = (
+            '<link rel="alternate" type="application/rss+xml" href="file:///etc/passwd">'
+            '<link rel="alternate" type="application/rss+xml" href="/ok.xml">'
+        )
+        self.assertEqual(
+            discover_feed_url("https://example.test/show", page),
+            "https://example.test/ok.xml",
+        )
+
+
+class _ShowHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):  # noqa: N802
+        if self.path == "/show":
+            body = b'<html><head><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head></html>'
+            content_type = "text/html"
+        elif self.path == "/feed.xml":
+            body = FEED.encode()
+            content_type = "application/rss+xml"
+        else:
+            body, content_type = b"missing", "text/plain"
+            self.send_response(404)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class DiscoveryIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ShowHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("feedparser"), "feedparser is not installed"
+    )
+    def test_fetch_feed_or_discover_via_homepage(self):
+        podcast, episodes = fetch_feed_or_discover(f"http://127.0.0.1:{self.port}/show")
+        self.assertEqual(podcast["title"], "Example Show")
+        self.assertEqual(podcast["feed_url"], f"http://127.0.0.1:{self.port}/feed.xml")
+        self.assertEqual(len(episodes), 1)
+
 
 
 if __name__ == "__main__":

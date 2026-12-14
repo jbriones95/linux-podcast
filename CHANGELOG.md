@@ -6,6 +6,12 @@ and releases are tagged `vX.Y.Z` on GitHub.
 
 ## [Unreleased]
 
+### Added
+
+- Feed autodiscovery: subscribing with a podcast homepage URL now finds the RSS/Atom feed advertised on the page.
+- Headless `postcast-refresh` command plus systemd user timer units (`io.postcast.refresh.timer`) so feeds refresh while the app is closed.
+- Refreshed screenshots (library, podcast details, now playing) captured on Linux against the current UI.
+
 ## [0.2.6] - 2026-12-14
 
 ### Fixed

@@ -1,0 +1,8 @@
+[Unit]
+Description=Postcast feed refresh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/postcast-refresh

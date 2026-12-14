@@ -32,6 +32,10 @@
       <caption>Podcast details</caption>
       <image>https://raw.githubusercontent.com/jbriones95/linux-podcast/main/screenshots/podcast-detail.png</image>
     </screenshot>
+    <screenshot>
+      <caption>Now playing</caption>
+      <image>https://raw.githubusercontent.com/jbriones95/linux-podcast/main/screenshots/player.png</image>
+    </screenshot>
   </screenshots>
   <content_rating type="oars-1.1">
     <content_attribute id="violence-cartoon">none</content_attribute>

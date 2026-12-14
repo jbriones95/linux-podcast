@@ -85,10 +85,13 @@ jobs:
           set -euo pipefail
           source /tmp/pmbvenv/bin/activate
           cd /tmp/pmaports/testing/postcast
+          # Capture placeholder state before checksum rewrites the staged copy.
+          is_placeholder=0
+          grep -q '^PLACEHOLDER' APKBUILD && is_placeholder=1
           pmbootstrap -p /tmp/pmaports -w /tmp/pmbwork checksum postcast
           # A committed (non-placeholder) checksum must match what checksum
           # just produced; regeneration must never silently repair drift.
-          if ! grep -q '^PLACEHOLDER' APKBUILD; then
+          if [ "$is_placeholder" -eq 0 ]; then
             if ! diff -q APKBUILD "$GITHUB_WORKSPACE/APKBUILD"; then
               echo "ERROR: pmbootstrap checksum changed APKBUILD; committed sha512sums are stale" >&2
               diff -u "$GITHUB_WORKSPACE/APKBUILD" APKBUILD || true

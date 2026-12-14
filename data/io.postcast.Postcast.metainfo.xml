@@ -8,9 +8,8 @@
   </description>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
-  <developer>
+  <developer id="io.postcast">
     <name>Jose Briones</name>
-    <email>thedumbphoneshow@gmail.com</email>
   </developer>
   <url type="homepage">https://github.com/jbriones95/linux-podcast</url>
   <url type="bugtracker">https://github.com/jbriones95/linux-podcast/issues</url>
@@ -35,11 +34,11 @@
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1">
-    <content_attribute id="violence">none</content_attribute>
-    <content_attribute id="sex">none</content_attribute>
+    <content_attribute id="violence-cartoon">none</content_attribute>
+    <content_attribute id="sex-themes">none</content_attribute>
     <content_attribute id="drugs-alcohol">none</content_attribute>
-    <content_attribute id="dangerous-situations">none</content_attribute>
-    <content_attribute id="social-contacts">none</content_attribute>
+    <content_attribute id="language-profanity">none</content_attribute>
+    <content_attribute id="social-chat">none</content_attribute>
   </content_rating>
   <releases>
     <release version="0.2.6" date="2026-12-14">

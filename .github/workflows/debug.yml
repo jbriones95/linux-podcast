@@ -19,7 +19,7 @@ jobs:
           python3 -m venv /tmp/pmbvenv
           source /tmp/pmbvenv/bin/activate
           git clone -q --depth 1 \
-            https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git \
+            https://gitlab.nura.eco/nura/pmbootstrap.git \
             /tmp/pmbootstrap
           pip install -q -e /tmp/pmbootstrap
           sudo apt-get update -qq
@@ -30,7 +30,7 @@ jobs:
       - name: Stage package sources
         run: |
           set -euo pipefail
-          git clone -q --depth 1 https://gitlab.postmarketos.org/postmarketOS/pmaports.git /tmp/pmaports
+          git clone -q --depth 1 https://gitlab.nura.eco/nura/pmaports.git /tmp/pmaports
           mkdir -p /tmp/pmaports/testing/postcast
           cp APKBUILD /tmp/pmaports/testing/postcast/APKBUILD
           sed -i 's/^pkgrel=.*/pkgrel=99/' /tmp/pmaports/testing/postcast/APKBUILD

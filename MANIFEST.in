@@ -1,0 +1,4 @@
+include LICENSE README.md
+recursive-include data *.desktop *.metainfo.xml *.svg
+global-exclude *.py[cod]
+global-exclude __pycache__

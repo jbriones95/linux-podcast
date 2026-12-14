@@ -6,7 +6,53 @@
   <description>
     <p>Postcast is a GTK4 podcast player built for postmarketOS. Subscribe to podcasts by RSS, stream or download episodes, and keep progress across sessions.</p>
   </description>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer>
+    <name>Jose Briones</name>
+    <email>thedumbphoneshow@gmail.com</email>
+  </developer>
+  <url type="homepage">https://github.com/jbriones95/linux-podcast</url>
+  <url type="bugtracker">https://github.com/jbriones95/linux-podcast/issues</url>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Player</category>
+  </categories>
+  <keywords>
+    <keyword>podcast</keyword>
+    <keyword>audio</keyword>
+    <keyword>rss</keyword>
+    <keyword>playback</keyword>
+  </keywords>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Podcast library</caption>
+      <image>https://raw.githubusercontent.com/jbriones95/linux-podcast/main/screenshots/library.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Podcast details</caption>
+      <image>https://raw.githubusercontent.com/jbriones95/linux-podcast/main/screenshots/podcast-detail.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1">
+    <content_attribute id="violence">none</content_attribute>
+    <content_attribute id="sex">none</content_attribute>
+    <content_attribute id="drugs-alcohol">none</content_attribute>
+    <content_attribute id="dangerous-situations">none</content_attribute>
+    <content_attribute id="social-contacts">none</content_attribute>
+  </content_rating>
   <releases>
+    <release version="0.2.6" date="2026-12-14">
+      <description>
+        <ul>
+          <li>Hardened downloads: truncated files are no longer marked complete, resume is validated, and failed re-downloads restart cleanly.</li>
+          <li>Feed fetching now times out and caps response size; malformed episode durations no longer break whole feeds.</li>
+          <li>Library database recovers from corruption instead of refusing to start; library sync and OPML imports are validated before merging.</li>
+          <li>Fixed queue auto-advance repeating the previous episode.</li>
+          <li>Phone usability: larger seek target and player controls, podcast names shown in search and queue, confirmation before deleting downloads.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.5" date="2026-09-25">
       <description>
         <p>Improved remote streaming and lockscreen seeking.</p>

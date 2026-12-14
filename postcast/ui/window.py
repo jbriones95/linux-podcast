@@ -1,5 +1,4 @@
 import threading
-from pathlib import Path
 
 import gi
 
@@ -27,6 +26,7 @@ class MainWindow(Adw.ApplicationWindow):
     def __init__(self, application):
         super().__init__(application=application, title="Postcast")
         self.app = application
+        self._inplace_toggle_id = None
         self._toast_overlay = Adw.ToastOverlay.new()
         self.set_content(self._toast_overlay)
 
@@ -55,6 +55,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.nav = self._sections["shows"][0]
         root.append(self._section_stack)
 
+        from .player_bar import PlayerBar, PlayerSheet
+        self.player_bar = PlayerBar(self)
+        root.append(self.player_bar)
+
         separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
         root.append(separator)
         self._section_buttons = {}
@@ -65,7 +69,7 @@ class MainWindow(Adw.ApplicationWindow):
         bottom.set_margin_bottom(4)
         previous = None
         for name, label, icon in (
-            ("shows", "Shows", "view-list-symbolic"),
+            ("shows", "Library", "view-list-symbolic"),
             ("new", "New", "mail-unread-symbolic"),
             ("favorites", "Favorites", "starred-symbolic"),
             ("downloaded", "Downloads", "folder-download-symbolic"),
@@ -85,9 +89,6 @@ class MainWindow(Adw.ApplicationWindow):
         self._section_buttons["shows"].set_active(True)
         root.append(bottom)
 
-        from .player_bar import PlayerBar, PlayerSheet
-        self.player_bar = PlayerBar(self)
-        root.append(self.player_bar)
         self.player_sheet = PlayerSheet(self)
         shell.add_overlay(self.player_sheet)
 
@@ -96,6 +97,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.app.connect("episode-finished", self._on_episode_finished)
         self.app.connect("playback-error", self._on_playback_error)
         self.app.connect("library-changed", self._on_library_changed)
+        self.app.connect("refresh-finished", self._on_refresh_finished)
         self.app.connect("queue-changed", self._on_queue_changed)
         self.app.connect("now-playing", self._on_now_playing)
         current_episode = self.app.playback.current_episode()
@@ -106,12 +108,20 @@ class MainWindow(Adw.ApplicationWindow):
         # roughly 412x915 logical pixels. Keep the desktop preview portrait
         # sized while allowing the compositor to maximize it on-device.
         self.set_default_size(412, 915)
-        self.set_size_request(360, 640)
+        self.set_size_request(320, 480)
         self.set_resizable(True)
         self.connect("notify::width", self._on_width_changed)
         self._on_width_changed()
 
         self._install_shortcuts()
+
+        recovered = getattr(self.app.db, "recovered_from_corruption", None)
+        if recovered:
+            GLib.idle_add(
+                lambda *_: self.toast(
+                    "Your library was recovered from a corrupted database."
+                )
+            )
 
     # ---------- public helpers ----------
     def toast(self, message):
@@ -227,6 +237,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.add_controller(key_controller)
 
     def _on_key_pressed(self, _controller, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape and self.player_sheet.get_visible():
+            self.player_sheet.close()
+            return True
         if not self._shortcut_allowed():
             return False
         if keyval == Gdk.KEY_space:
@@ -274,6 +287,7 @@ class MainWindow(Adw.ApplicationWindow):
             ("Rewind 15 seconds", "Left"),
             ("Skip forward 30 seconds", "Right"),
             ("Close player", "BackSpace"),
+            ("Close player", "Escape"),
         ):
             group.append(Gtk.ShortcutsShortcut(title=title, accelerator=accelerator))
         section.append(group)
@@ -304,12 +318,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.nav.push(page)
 
     # ---------- feed subscribe helper (main-thread safe) ----------
-    def _subscribe(self, feed_url, on_done=None, fallback_image_url=""):
+    def _subscribe(self, feed_url, on_done=None, fallback_image_url="", navigate=True):
         try:
             feed_url = normalize_feed_url(feed_url)
         except ValueError as exc:
             self._subscribe_done(
-                None, {"feed_url": feed_url, "error": str(exc)}, on_done
+                None, {"feed_url": feed_url, "error": str(exc)}, on_done, navigate
             )
             return
 
@@ -322,6 +336,7 @@ class MainWindow(Adw.ApplicationWindow):
                     None,
                     {"feed_url": feed_url, "error": str(exc)},
                     on_done,
+                    navigate,
                 )
                 return
             except Exception as exc:
@@ -330,23 +345,25 @@ class MainWindow(Adw.ApplicationWindow):
                     None,
                     {"feed_url": feed_url, "error": f"Could not read feed: {exc}"},
                     on_done,
+                    navigate,
                 )
                 return
             if not podcast.get("image_url") and fallback_image_url:
                 podcast["image_url"] = fallback_image_url
             podcast_id = self.app.db.upsert_podcast(podcast)
             self.app.db.sync_episodes(podcast_id, episodes)
-            GLib.idle_add(self._subscribe_done, podcast_id, None, on_done)
+            GLib.idle_add(self._subscribe_done, podcast_id, None, on_done, navigate)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _subscribe_done(self, podcast_id, err, on_done=None):
+    def _subscribe_done(self, podcast_id, err, on_done=None, navigate=True):
         if on_done:
             on_done(podcast_id, err)
         self.app.refresh_library()
         if podcast_id and err is None:
             self.toast("Subscribed!")
-            self.open_podcast(podcast_id)
+            if navigate:
+                self.open_podcast(podcast_id)
         elif err is not None:
             self.toast(f"Could not add feed: {err.get('error','')}")
 
@@ -374,14 +391,10 @@ class MainWindow(Adw.ApplicationWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def import_opml(self, path):
-        try:
-            urls = import_opml(path)
-        except Exception as exc:
-            self.toast(f"Could not import OPML: {exc}")
-            return
-
         def work():
+            urls = import_opml(path)
             imported = 0
+            skipped = 0
             for url in urls:
                 try:
                     url = normalize_feed_url(url)
@@ -390,10 +403,20 @@ class MainWindow(Adw.ApplicationWindow):
                     self.app.db.sync_episodes(podcast_id, episodes)
                     imported += 1
                 except Exception:
+                    skipped += 1
                     continue
-            GLib.idle_add(self._opml_imported, imported)
+            return imported, skipped
 
-        threading.Thread(target=work, daemon=True, name="postcast-opml-import").start()
+        def done(result):
+            if isinstance(result, Exception):
+                self.toast(f"Could not import OPML: {result}")
+                return
+            imported, skipped = result
+            self._opml_imported(imported, skipped)
+
+        self.app.async_tasks.submit(
+            "opml-import", work, done, lambda callback: GLib.idle_add(callback)
+        )
 
     def export_library(self, path):
         try:
@@ -412,9 +435,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.app.refresh_library()
         self.toast(f"Merged {count} episode{'s' if count != 1 else ''}.")
 
-    def _opml_imported(self, count):
+    def _opml_imported(self, count, skipped=0):
         self.app.refresh_library()
-        self.toast(f"Imported {count} podcast{'s' if count != 1 else ''}.")
+        message = f"Imported {count} podcast{'s' if count != 1 else ''}."
+        if skipped:
+            message += f" Skipped {skipped}."
+        self.toast(message)
 
     # ---------- app signal handlers ----------
     def _on_position(self, app, pos, dur):
@@ -431,8 +457,53 @@ class MainWindow(Adw.ApplicationWindow):
         self.toast(f"Playback error: {message}")
         self.player_bar.on_finished()
 
+    def _on_refresh_finished(self, _app, errors):
+        if not errors:
+            return
+        toast = Adw.Toast.new(
+            f"Could not refresh {errors} feed{'s' if errors != 1 else ''}."
+        )
+        toast.set_button_label("Retry")
+        toast.connect("button-clicked", lambda *_: self.app.start_refresh_feeds())
+        self._toast_overlay.add_toast(toast)
+
     def _on_library_changed(self, app):
+        episode_id = getattr(self, "_inplace_toggle_id", None)
+        if episode_id is not None:
+            self._inplace_toggle_id = None
+            page = self.current_page()
+            if isinstance(page, EpisodeCollectionPage):
+                episode = self.app.db.episode(episode_id)
+                if episode is not None and (
+                    (page.mode == "favorites" and not episode.favorite)
+                    or (page.mode == "new" and episode.played)
+                ):
+                    page.refresh()
+                    return
+            if self._update_episode_row_in_place(episode_id):
+                return
         self.refresh_current_page()
+
+    def _update_episode_row_in_place(self, episode_id):
+        page = self.current_page()
+        rows = getattr(page, "_rows", None)
+        if isinstance(rows, dict) and episode_id in rows:
+            rows[episode_id].update_toggle_states()
+            return True
+        bindings = getattr(page, "_row_bindings", None)
+        if isinstance(bindings, dict) and episode_id in bindings:
+            bindings[episode_id].update_toggle_states()
+            return True
+        listbox = getattr(page, "_listbox", None)
+        if listbox is not None:
+            child = listbox.get_first_child()
+            while child is not None:
+                episode = getattr(child, "episode", None)
+                if episode is not None and episode.id == episode_id:
+                    child.update_toggle_states()
+                    return True
+                child = child.get_next_sibling()
+        return False
 
     def _on_queue_changed(self, app):
         if isinstance(self.current_page(), QueuePage):
@@ -471,11 +542,25 @@ class MainWindow(Adw.ApplicationWindow):
 
     def delete_episode_audio(self, episode_id):
         ep = self.app.db.episode(episode_id)
-        if ep and ep.downloaded_path:
-            try:
-                Path(ep.downloaded_path).unlink(missing_ok=True)
-            except OSError:
-                pass
-            self.app.db.clear_download(episode_id)
-            self.toast("Download deleted.")
-            self.refresh_current_page()
+        if not ep or not ep.downloaded_path:
+            return
+        dialog = Adw.AlertDialog.new(
+            "Delete download?",
+            f"Delete the downloaded audio for “{ep.title or 'this episode'}”?",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("delete", "Delete")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+
+        def on_response(_dlg, resp):
+            if resp != "delete":
+                return
+            if self.app.delete_download(ep):
+                self.toast("Download deleted.")
+                self.refresh_current_page()
+            else:
+                self.toast("Could not delete download.")
+
+        dialog.connect("response", on_response)
+        dialog.present(self)

@@ -2,6 +2,8 @@ import json
 import time
 from pathlib import Path
 
+MAX_SYNC_BYTES = 20 * 1024 * 1024
+
 
 def export_library(db, path):
     path = Path(path)
@@ -12,6 +14,11 @@ def export_library(db, path):
 
 
 def import_library(db, path):
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    path = Path(path)
+    if path.stat().st_size > MAX_SYNC_BYTES:
+        raise ValueError("Library sync file is too large.")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid library sync file.")
     state = payload.get("library", payload)
     return db.import_sync_state(state)

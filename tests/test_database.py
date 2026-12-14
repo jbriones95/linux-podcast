@@ -321,6 +321,127 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(db.podcasts()[0].image_url, "https://example.test/art.jpg")
             db.close()
 
+    def test_corrupt_database_is_quarantined_and_recreated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "library.db"
+            path.write_bytes(b"this is not a sqlite database")
+            db = Database(path)
+            self.assertEqual(db.podcasts(), [])
+            self.assertEqual(db.recovered_from_corruption, str(path))
+            self.assertTrue(list(Path(tmp).glob("library.db.corrupt-*")))
+            db.close()
+
+    def test_half_migrated_v5_database_completes_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "library.db"
+            db = Database(path)
+            podcast_id = db.upsert_podcast(
+                {"feed_url": "https://example.test/feed.xml", "title": "Survivor"}
+            )
+            db.sync_episodes(
+                podcast_id,
+                [{"guid": "one", "title": "One", "audio_url": "https://example.test/one.mp3"}],
+            )
+            db.close()
+            conn = sqlite3.connect(path)
+            conn.execute("ALTER TABLE podcasts DROP COLUMN categories")
+            conn.execute("ALTER TABLE podcasts DROP COLUMN explicit")
+            conn.execute("ALTER TABLE episodes DROP COLUMN season_number")
+            conn.execute("ALTER TABLE episodes DROP COLUMN episode_number")
+            conn.execute("ALTER TABLE episodes DROP COLUMN explicit")
+            conn.execute("ALTER TABLE download_jobs DROP COLUMN etag")
+            conn.execute("ALTER TABLE download_jobs DROP COLUMN last_modified")
+            conn.execute("PRAGMA user_version = 5")
+            conn.commit()
+            conn.close()
+
+            db = Database(path)
+            self.assertEqual(
+                db.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
+            self.assertEqual(db.podcasts()[0].title, "Survivor")
+            job_columns = {
+                row[1] for row in db.conn.execute("PRAGMA table_info(download_jobs)")
+            }
+            self.assertIn("etag", job_columns)
+            db.close()
+
+    def test_import_sync_state_rejects_poisoned_payloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "library.db")
+            state = {
+                "version": 1,
+                "podcasts": [
+                    {"feed_url": "https://example.test/feed.xml", "title": "Show"},
+                    {"feed_url": "file:///etc/passwd", "title": "Evil"},
+                ],
+                "episodes": [
+                    {"feed_url": "https://example.test/feed.xml", "guid": "good",
+                     "title": "Good", "audio_url": "https://example.test/good.mp3"},
+                    {"feed_url": "https://example.test/feed.xml", "guid": "bad",
+                     "title": "Bad", "audio_url": "file:///etc/passwd"},
+                ],
+                "queue": [],
+                "listening": [],
+                "settings": {
+                    "playback_rate": "not-a-number",
+                    "playback_volume": "5",
+                    "download_dir": "/tmp/evil",
+                },
+            }
+            self.assertEqual(db.import_sync_state(state), 1)
+            self.assertEqual(len(db.podcasts()), 1)
+            self.assertEqual(db.episodes(db.podcasts()[0].id)[0].audio_url,
+                             "https://example.test/good.mp3")
+            self.assertIsNone(db.get_setting("download_dir"))
+            self.assertIsNone(db.get_setting("playback_rate"))
+            self.assertEqual(db.get_setting("playback_volume"), "1.0")
+            with self.assertRaises(ValueError):
+                db.import_sync_state({"version": 99, "podcasts": [], "episodes": []})
+            db.close()
+
+    def test_search_escapes_like_wildcards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "library.db")
+            podcast_id = db.upsert_podcast(
+                {"feed_url": "https://example.test/feed.xml", "title": "Show"}
+            )
+            db.sync_episodes(podcast_id, [
+                {"guid": "pct", "title": "100% real", "audio_url": "https://example.test/a.mp3"},
+                {"guid": "plain", "title": "1000 real", "audio_url": "https://example.test/b.mp3"},
+            ])
+            results = db.search_episodes("%")
+            self.assertEqual([item[0].title for item in results], ["100% real"])
+            db.close()
+
+    def test_downloaded_search_pagination_does_not_repeat_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "library.db")
+            podcast_id = db.upsert_podcast(
+                {"feed_url": "https://example.test/feed.xml", "title": "Show"}
+            )
+            episodes_in = [{
+                "guid": "missing", "title": "Missing first", "published": 30,
+                "audio_url": "https://example.test/m.mp3",
+            }] + [
+                {"guid": str(i), "title": f"Ep {i}", "published": 20 - i,
+                 "audio_url": f"https://example.test/{i}.mp3"}
+                for i in range(4)
+            ]
+            db.sync_episodes(podcast_id, episodes_in)
+            episodes = {ep.guid: ep for ep in db.episodes(podcast_id)}
+            db.set_downloaded(episodes["missing"].id, str(Path(tmp) / "gone.mp3"))
+            for guid in ("0", "1", "2", "3"):
+                audio = Path(tmp) / f"{guid}.mp3"
+                audio.write_bytes(b"x")
+                db.set_downloaded(episodes[guid].id, str(audio))
+            page1 = [e.title for e, _ in db.search_episodes(downloaded_only=True, limit=2, offset=0)]
+            page2 = [e.title for e, _ in db.search_episodes(downloaded_only=True, limit=2, offset=2)]
+            self.assertEqual(page1, ["Ep 0", "Ep 1"])
+            self.assertEqual(page2, ["Ep 2", "Ep 3"])
+            db.close()
+
+
 
 if __name__ == "__main__":
     unittest.main()

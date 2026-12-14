@@ -45,6 +45,7 @@ class EpisodeRow(Gtk.ListBoxRow):
         self.podcast = podcast
         self._show_podcast = show_podcast
         self._artwork_token = object()
+        self._episode_title = episode.title or "Untitled episode"
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.set_margin_start(12)
@@ -140,7 +141,7 @@ class EpisodeRow(Gtk.ListBoxRow):
         self.play_btn.connect("clicked", self._on_play)
         self.play_btn.set_size_request(44, 44)
 
-        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         actions.set_halign(Gtk.Align.END)
         for button in (
             self.favorite_btn,
@@ -179,6 +180,7 @@ class EpisodeRow(Gtk.ListBoxRow):
     def _add_queue_move_button(self, box, icon, tooltip, target_position):
         button = Gtk.Button(icon_name=icon)
         button.set_tooltip_text(tooltip)
+        _accessible_label(button, f"{tooltip} episode {self._episode_title}")
         button.add_css_class("flat")
         button.set_size_request(44, 44)
         button.connect(
@@ -200,8 +202,15 @@ class EpisodeRow(Gtk.ListBoxRow):
         return callback
 
     def rerender(self, episode):
+        self.update_toggle_states(episode)
+
+    def update_toggle_states(self, episode=None):
+        """Refresh fav/played/download icons in place (no rebuild)."""
+        if episode is None:
+            episode = self.app.db.episode(self.episode.id)
         if episode is None:
             return
+        self._episode_title = episode.title or self._episode_title
         self.episode.played = episode.played
         self.episode.favorite = episode.favorite
         self.episode.position_seconds = episode.position_seconds
@@ -209,6 +218,7 @@ class EpisodeRow(Gtk.ListBoxRow):
         self._update_download_icon()
         self._update_play_icon()
         self._update_state_icons()
+        self._update_queue_icon()
 
     # ---- actions ----
     def _on_play(self, *args):
@@ -221,10 +231,21 @@ class EpisodeRow(Gtk.ListBoxRow):
             self.app.download_toggle(self.episode)
 
     def _on_favorite(self, *args):
-        self.app.toggle_favorite(self.episode)
+        # Window updates this row in place instead of rebuilding the page.
+        self.window._inplace_toggle_id = self.episode.id
+        try:
+            self.app.toggle_favorite(self.episode)
+        finally:
+            self.window._inplace_toggle_id = None
+        self.update_toggle_states()
 
     def _on_played(self, *args):
-        self.app.toggle_played(self.episode)
+        self.window._inplace_toggle_id = self.episode.id
+        try:
+            self.app.toggle_played(self.episode)
+        finally:
+            self.window._inplace_toggle_id = None
+        self.update_toggle_states()
 
     def _on_queue(self, *args):
         if self.app.playback.is_queued(self.episode):
@@ -237,11 +258,11 @@ class EpisodeRow(Gtk.ListBoxRow):
         if self.app.playback.is_queued(self.episode):
             self.queue_btn.set_icon_name("list-remove-symbolic")
             self.queue_btn.set_tooltip_text("Remove from queue")
-            _accessible_label(self.queue_btn, "Remove episode from queue")
+            _accessible_label(self.queue_btn, f"Remove episode from queue: {self._episode_title}")
         else:
             self.queue_btn.set_icon_name("list-add-symbolic")
             self.queue_btn.set_tooltip_text("Add to queue")
-            _accessible_label(self.queue_btn, "Add episode to queue")
+            _accessible_label(self.queue_btn, f"Add episode to queue: {self._episode_title}")
 
     # ---- state ----
     def update_download_state(self, downloading=False, progress=None, state=None):
@@ -257,41 +278,41 @@ class EpisodeRow(Gtk.ListBoxRow):
         playing = self.window.is_current(self.episode.id)
         if playing and self.app.player.is_playing():
             self.play_btn.set_icon_name("media-playback-pause-symbolic")
-            _accessible_label(self.play_btn, "Pause episode")
+            _accessible_label(self.play_btn, f"Pause episode: {self._episode_title}")
         else:
             self.play_btn.set_icon_name("media-playback-start-symbolic")
-            _accessible_label(self.play_btn, "Play episode")
+            _accessible_label(self.play_btn, f"Play episode: {self._episode_title}")
 
     def _update_state_icons(self):
         if self.episode.favorite:
             self.favorite_btn.set_icon_name("starred-symbolic")
             self.favorite_btn.set_tooltip_text("Remove favorite")
-            _accessible_label(self.favorite_btn, "Remove episode from favorites")
+            _accessible_label(self.favorite_btn, f"Remove episode from favorites: {self._episode_title}")
         else:
             self.favorite_btn.set_icon_name("non-starred-symbolic")
             self.favorite_btn.set_tooltip_text("Add favorite")
-            _accessible_label(self.favorite_btn, "Add episode to favorites")
+            _accessible_label(self.favorite_btn, f"Add episode to favorites: {self._episode_title}")
         if self.episode.played:
             self.played_btn.set_icon_name("mail-read-symbolic")
             self.played_btn.set_tooltip_text("Mark unplayed")
-            _accessible_label(self.played_btn, "Mark episode unplayed")
+            _accessible_label(self.played_btn, f"Mark episode unplayed: {self._episode_title}")
         else:
             self.played_btn.set_icon_name("mail-unread-symbolic")
             self.played_btn.set_tooltip_text("Mark played")
-            _accessible_label(self.played_btn, "Mark episode played")
+            _accessible_label(self.played_btn, f"Mark episode played: {self._episode_title}")
 
     def _update_download_icon(self):
         if getattr(self, "_download_state", None) == "queued":
             self.download_btn.set_icon_name("folder-download-symbolic")
             self.download_btn.set_tooltip_text("Download queued")
-            _accessible_label(self.download_btn, "Download queued")
+            _accessible_label(self.download_btn, f"Download queued: {self._episode_title}")
             self.download_progress.set_visible(False)
             self.state.set_text("Queued for download")
             return
         if getattr(self, "_downloading", False):
             self.download_btn.set_icon_name("media-playback-stop-symbolic")
             self.download_btn.set_tooltip_text("Cancel download")
-            _accessible_label(self.download_btn, "Cancel episode download")
+            _accessible_label(self.download_btn, f"Cancel episode download: {self._episode_title}")
             self.download_progress.set_visible(True)
             if self._progress is not None:
                 self.download_progress.set_fraction(self._progress)
@@ -302,14 +323,14 @@ class EpisodeRow(Gtk.ListBoxRow):
             return
         self.download_progress.set_visible(False)
         if self.episode.is_downloaded:
-            self.download_btn.set_icon_name("folder-download-symbolic")
+            self.download_btn.set_icon_name("user-trash-symbolic")
             self.download_btn.set_tooltip_text("Delete downloaded episode")
-            _accessible_label(self.download_btn, "Delete downloaded episode")
+            _accessible_label(self.download_btn, f"Delete downloaded episode: {self._episode_title}")
             self.state.set_text("Downloaded · " + self._progress_text())
         else:
             self.download_btn.set_icon_name("folder-download-symbolic")
             self.download_btn.set_tooltip_text("Download")
-            _accessible_label(self.download_btn, "Download episode")
+            _accessible_label(self.download_btn, f"Download episode: {self._episode_title}")
             self.state.set_text(self._progress_text())
 
     def _progress_text(self):

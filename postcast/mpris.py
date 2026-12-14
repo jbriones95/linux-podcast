@@ -162,27 +162,39 @@ class MprisService:
             }
             return root.get(name)
 
+        # Build only the requested property: Position is polled often and
+        # must not pay for metadata or filesystem checks.
         playback = self.app.playback
-        player = self.app.player
-        values = {
-            "PlaybackStatus": GLib.Variant("s", self._status()),
-            "LoopStatus": GLib.Variant("s", "None"),
-            "Rate": GLib.Variant("d", playback.speed()),
-            "Shuffle": GLib.Variant("b", False),
-            "Metadata": GLib.Variant("a{sv}", self._metadata()),
-            "Volume": GLib.Variant("d", playback.volume()),
-            "MinimumRate": GLib.Variant("d", 0.5),
-            "MaximumRate": GLib.Variant("d", 3.0),
-            "CanGoNext": GLib.Variant("b", playback.can_go_next()),
-            "CanGoPrevious": GLib.Variant("b", playback.can_go_previous()),
-            "CanPlay": GLib.Variant("b", bool(playback.current_episode() and playback.current_episode().playable_uri())),
-            "CanPause": GLib.Variant("b", bool(playback.current_episode() and playback.current_episode().playable_uri())),
-            "CanSeek": GLib.Variant("b", playback.current_episode() is not None),
-            "CanControl": GLib.Variant("b", True),
-        }
         if name == "Position":
-            return GLib.Variant("x", int(player.position()[0] * 1_000_000))
-        return values.get(name)
+            return GLib.Variant("x", int(self.app.player.position()[0] * 1_000_000))
+        if name == "PlaybackStatus":
+            return GLib.Variant("s", self._status())
+        if name == "LoopStatus":
+            return GLib.Variant("s", "None")
+        if name == "Rate":
+            return GLib.Variant("d", playback.speed())
+        if name == "Shuffle":
+            return GLib.Variant("b", False)
+        if name == "Metadata":
+            return GLib.Variant("a{sv}", self._metadata())
+        if name == "Volume":
+            return GLib.Variant("d", playback.volume())
+        if name == "MinimumRate":
+            return GLib.Variant("d", 0.5)
+        if name == "MaximumRate":
+            return GLib.Variant("d", 3.0)
+        if name == "CanGoNext":
+            return GLib.Variant("b", playback.can_go_next())
+        if name == "CanGoPrevious":
+            return GLib.Variant("b", playback.can_go_previous())
+        if name in ("CanPlay", "CanPause"):
+            episode = playback.current_episode()
+            return GLib.Variant("b", bool(episode and episode.playable_uri()))
+        if name == "CanSeek":
+            return GLib.Variant("b", playback.current_episode() is not None)
+        if name == "CanControl":
+            return GLib.Variant("b", True)
+        return None
 
     def _set_property(self, _connection, _sender, _path, interface, name, value):
         if interface != "org.mpris.MediaPlayer2.Player":
@@ -225,9 +237,9 @@ class MprisService:
                 "s", datetime.fromtimestamp(episode.published, timezone.utc).isoformat()
             )
         if podcast and podcast.image_url:
-            values["mpris:artUrl"] = GLib.Variant(
-                "s", self.app.artwork.cached_uri(podcast.image_url) or podcast.image_url
-            )
+            cached = self.app.artwork.cached_uri(podcast.image_url)
+            if cached:
+                values["mpris:artUrl"] = GLib.Variant("s", cached)
         return values
 
     def _track_id(self):

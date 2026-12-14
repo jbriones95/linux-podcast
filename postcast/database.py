@@ -1,3 +1,4 @@
+import logging
 import sqlite3
 import threading
 import time
@@ -5,10 +6,38 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from .config import db_path
+from .feed import normalize_feed_url
 from .models import Episode, Podcast
+from .netfetch import is_http_url
 from .performance import timed
 
-SCHEMA_VERSION = 6
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 7
+
+MAX_SYNC_PODCASTS = 1000
+MAX_SYNC_EPISODES = 50000
+MAX_SYNC_ITEMS = 50000
+
+
+def _safe_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _bounded_int(value, default=0, minimum=None, maximum=None):
+    result = _safe_int(value, default)
+    if minimum is not None:
+        result = max(minimum, result)
+    if maximum is not None:
+        result = min(maximum, result)
+    return result
+
+
+def _bounded_text(value, limit):
+    return str(value or "")[:limit]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS podcasts (
@@ -51,11 +80,45 @@ class Database:
     def __init__(self, path=None):
         self.path = str(path or db_path())
         self._lock = threading.RLock()
+        self.conn = None
+        self.recovered_from_corruption = None
+        try:
+            self._open()
+        except sqlite3.DatabaseError:
+            logger.exception("Library database is corrupt; recreating it at %s", self.path)
+            self._quarantine_corrupt()
+            self._open()
+
+    def _open(self):
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA journal_mode = WAL")
         self._migrate()
+
+    def _quarantine_corrupt(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except sqlite3.DatabaseError:
+                pass
+            self.conn = None
+        if self.path == ":memory:":
+            return
+        stamp = int(time.time())
+        base = Path(self.path)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = Path(str(base) + suffix)
+            if candidate.exists():
+                candidate.replace(Path(f"{candidate}.corrupt-{stamp}"))
+        self.recovered_from_corruption = str(base)
+
+    def _add_column(self, table, name, definition):
+        columns = {
+            row[1] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if name not in columns:
+            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
     def _migrate(self):
         """Create or upgrade the database without dropping user data."""
@@ -73,17 +136,11 @@ class Database:
             current = 1
 
         if current < 2:
-            columns = {
-                row[1]
-                for row in self.conn.execute("PRAGMA table_info(episodes)").fetchall()
-            }
-            if "favorite" not in columns:
-                self.conn.execute(
-                    "ALTER TABLE episodes ADD COLUMN favorite INTEGER DEFAULT 0"
-                )
+            self._add_column("episodes", "favorite", "INTEGER DEFAULT 0")
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_episodes_favorite ON episodes(favorite)"
             )
+            self.conn.commit()
             current = 2
 
         if current < 3:
@@ -138,17 +195,20 @@ class Database:
             current = 5
 
         if current < 6:
-            self.conn.executescript(
-                """
-                ALTER TABLE podcasts ADD COLUMN language TEXT DEFAULT '';
-                ALTER TABLE podcasts ADD COLUMN categories TEXT DEFAULT '';
-                ALTER TABLE podcasts ADD COLUMN explicit INTEGER DEFAULT 0;
-                ALTER TABLE episodes ADD COLUMN season_number INTEGER;
-                ALTER TABLE episodes ADD COLUMN episode_number INTEGER;
-                ALTER TABLE episodes ADD COLUMN explicit INTEGER DEFAULT 0;
-                """
-            )
+            self._add_column("podcasts", "language", "TEXT DEFAULT ''")
+            self._add_column("podcasts", "categories", "TEXT DEFAULT ''")
+            self._add_column("podcasts", "explicit", "INTEGER DEFAULT 0")
+            self._add_column("episodes", "season_number", "INTEGER")
+            self._add_column("episodes", "episode_number", "INTEGER")
+            self._add_column("episodes", "explicit", "INTEGER DEFAULT 0")
+            self.conn.commit()
             current = 6
+
+        if current < 7:
+            self._add_column("download_jobs", "etag", "TEXT")
+            self._add_column("download_jobs", "last_modified", "TEXT")
+            self.conn.commit()
+            current = 7
 
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self.conn.commit()
@@ -162,36 +222,40 @@ class Database:
     # ---- podcasts ----
     def upsert_podcast(self, data: dict) -> int:
         with self._lock:
-            values = {
-                "feed_url": data["feed_url"],
-                "title": data.get("title", ""),
-                "author": data.get("author", ""),
-                "description": data.get("description", ""),
-                "image_url": data.get("image_url", ""),
-                "link": data.get("link", ""),
-                "language": data.get("language", ""),
-                "categories": data.get("categories", ""),
-                "explicit": 1 if data.get("explicit") else 0,
-            }
-            self.conn.execute(
-                """INSERT INTO podcasts
-                   (feed_url, title, author, description, image_url, link, language, categories, explicit)
-                   VALUES (:feed_url, :title, :author, :description, :image_url, :link,
-                           :language, :categories, :explicit)
-                   ON CONFLICT(feed_url) DO UPDATE SET
-                     title=excluded.title, author=excluded.author,
-                     description=excluded.description,
-                     image_url=CASE WHEN excluded.image_url != ''
-                                    THEN excluded.image_url ELSE podcasts.image_url END,
-                      link=excluded.link, language=excluded.language,
-                      categories=excluded.categories, explicit=excluded.explicit""",
-                values,
-            )
+            podcast_id = self._upsert_podcast_locked(data)
             self.conn.commit()
-            row = self.conn.execute(
-                "SELECT id FROM podcasts WHERE feed_url = ?", (values["feed_url"],)
-            ).fetchone()
-            return row["id"]
+            return podcast_id
+
+    def _upsert_podcast_locked(self, data: dict) -> int:
+        values = {
+            "feed_url": data["feed_url"],
+            "title": data.get("title", ""),
+            "author": data.get("author", ""),
+            "description": data.get("description", ""),
+            "image_url": data.get("image_url", ""),
+            "link": data.get("link", ""),
+            "language": data.get("language", ""),
+            "categories": data.get("categories", ""),
+            "explicit": 1 if data.get("explicit") else 0,
+        }
+        self.conn.execute(
+            """INSERT INTO podcasts
+               (feed_url, title, author, description, image_url, link, language, categories, explicit)
+               VALUES (:feed_url, :title, :author, :description, :image_url, :link,
+                       :language, :categories, :explicit)
+               ON CONFLICT(feed_url) DO UPDATE SET
+                 title=excluded.title, author=excluded.author,
+                 description=excluded.description,
+                 image_url=CASE WHEN excluded.image_url != ''
+                                THEN excluded.image_url ELSE podcasts.image_url END,
+                  link=excluded.link, language=excluded.language,
+                  categories=excluded.categories, explicit=excluded.explicit""",
+            values,
+        )
+        row = self.conn.execute(
+            "SELECT id FROM podcasts WHERE feed_url = ?", (values["feed_url"],)
+        ).fetchone()
+        return row["id"]
 
     @timed("db.podcasts")
     def podcasts(self):
@@ -224,6 +288,34 @@ class Database:
             self.conn.execute("DELETE FROM podcasts WHERE id = ?", (podcast_id,))
             self.conn.commit()
 
+    def podcast_download_paths(self, podcast_id):
+        """Downloaded/partial file paths for a podcast (collect before deleting it)."""
+        with self._lock:
+            paths = [
+                row[0]
+                for row in self.conn.execute(
+                    "SELECT downloaded_path FROM episodes "
+                    "WHERE podcast_id = ? AND downloaded_path != ''",
+                    (podcast_id,),
+                ).fetchall()
+            ]
+            paths.extend(
+                row[0]
+                for row in self.conn.execute(
+                    """SELECT j.partial_path FROM download_jobs j
+                       JOIN episodes e ON e.id = j.episode_id WHERE e.podcast_id = ?""",
+                    (podcast_id,),
+                ).fetchall()
+            )
+            return paths
+
+    def episodes_with_downloads(self):
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM episodes WHERE downloaded_path != ''"
+            ).fetchall()
+            return [Episode.from_row(row) for row in rows]
+
     # ---- episodes ----
     @timed("db.episodes")
     def episodes(self, podcast_id, limit=None, offset=0):
@@ -252,10 +344,13 @@ class Database:
             clauses = []
             params = []
             if query.strip():
-                term = f"%{query.strip()}%"
+                escaped = (
+                    query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                )
+                term = f"%{escaped}%"
                 clauses.append(
-                    "(e.title LIKE ? COLLATE NOCASE OR e.description LIKE ? COLLATE NOCASE "
-                    "OR p.title LIKE ? COLLATE NOCASE OR p.author LIKE ? COLLATE NOCASE)"
+                    "(e.title LIKE ? ESCAPE '\\' COLLATE NOCASE OR e.description LIKE ? ESCAPE '\\' COLLATE NOCASE "
+                    "OR p.title LIKE ? ESCAPE '\\' COLLATE NOCASE OR p.author LIKE ? ESCAPE '\\' COLLATE NOCASE)"
                 )
                 params.extend([term, term, term, term])
             if favorites_only:
@@ -273,7 +368,9 @@ class Database:
                      FROM episodes e JOIN podcasts p ON p.id = e.podcast_id
                      {where}
                      ORDER BY COALESCE(e.published, 0) DESC, e.id DESC"""
-            if limit is not None:
+            # Downloaded files are verified on disk in Python, so paginate
+            # after filtering instead of LIMIT-then-filter (which repeats rows).
+            if limit is not None and not downloaded_only:
                 sql += " LIMIT ? OFFSET ?"
                 params.extend([int(limit), int(offset)])
             rows = self.conn.execute(sql, params).fetchall()
@@ -292,18 +389,22 @@ class Database:
                     link=row["result_podcast_link"] or "",
                 )
                 results.append((episode, podcast))
+            if downloaded_only and limit is not None:
+                return results[int(offset):int(offset) + int(limit)]
             return results
 
     @timed("db.recent_episodes")
-    def recent_episodes(self, limit=None, offset=0):
+    def recent_episodes(self, limit=None, offset=0, unplayed_only=False):
         """Return newest episodes across all subscribed podcasts."""
         with self._lock:
             query = """SELECT e.*, p.id AS result_podcast_id,
                               p.feed_url AS result_feed_url, p.title AS result_podcast_title,
                               p.author AS result_podcast_author, p.description AS result_podcast_description,
                               p.image_url AS result_podcast_image_url, p.link AS result_podcast_link
-                       FROM episodes e JOIN podcasts p ON p.id=e.podcast_id
-                       ORDER BY COALESCE(e.published, 0) DESC, e.id DESC"""
+                       FROM episodes e JOIN podcasts p ON p.id=e.podcast_id"""
+            if unplayed_only:
+                query += " WHERE e.played = 0"
+            query += " ORDER BY COALESCE(e.published, 0) DESC, e.id DESC"
             params = ()
             if limit is not None:
                 query += " LIMIT ? OFFSET ?"
@@ -391,43 +492,48 @@ class Database:
     def sync_episodes(self, podcast_id, episodes):
         with self._lock:
             new_count = 0
-            for ep in episodes:
-                if not ep.get("audio_url"):
-                    continue
-                guid = ep.get("guid") or ep["audio_url"]
-                exists = self.conn.execute(
-                    "SELECT 1 FROM episodes WHERE podcast_id=? AND guid=?",
-                    (podcast_id, guid),
-                ).fetchone()
-                if exists is None:
-                    new_count += 1
-                self.conn.execute(
-                    """INSERT INTO episodes
-                       (podcast_id, guid, title, description, audio_url,
-                        duration_seconds, published, season_number, episode_number, explicit)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(podcast_id, guid) DO UPDATE SET
-                         title=excluded.title, description=excluded.description,
-                         audio_url=excluded.audio_url,
-                          duration_seconds=excluded.duration_seconds,
-                          published=excluded.published,
-                          season_number=excluded.season_number,
-                          episode_number=excluded.episode_number,
-                          explicit=excluded.explicit""",
-                    (
-                        podcast_id,
-                        guid,
-                        ep.get("title", ""),
-                        ep.get("description", ""),
-                        ep["audio_url"],
-                        int(ep.get("duration_seconds") or 0),
-                        ep.get("published"),
-                        ep.get("season_number"),
-                        ep.get("episode_number"),
-                        1 if ep.get("explicit") else 0,
-                    ),
-                )
-            self.conn.commit()
+            try:
+                for ep in episodes:
+                    if not ep.get("audio_url"):
+                        continue
+                    guid = _bounded_text(ep.get("guid") or ep["audio_url"], 4000)
+                    exists = self.conn.execute(
+                        "SELECT 1 FROM episodes WHERE podcast_id=? AND guid=?",
+                        (podcast_id, guid),
+                    ).fetchone()
+                    if exists is None:
+                        new_count += 1
+                    published = ep.get("published")
+                    self.conn.execute(
+                        """INSERT INTO episodes
+                           (podcast_id, guid, title, description, audio_url,
+                            duration_seconds, published, season_number, episode_number, explicit)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(podcast_id, guid) DO UPDATE SET
+                             title=excluded.title, description=excluded.description,
+                             audio_url=excluded.audio_url,
+                              duration_seconds=excluded.duration_seconds,
+                              published=excluded.published,
+                              season_number=excluded.season_number,
+                              episode_number=excluded.episode_number,
+                              explicit=excluded.explicit""",
+                        (
+                            podcast_id,
+                            guid,
+                            _bounded_text(ep.get("title", ""), 500),
+                            _bounded_text(ep.get("description", ""), 20000),
+                            _bounded_text(ep["audio_url"], 4000),
+                            _bounded_int(ep.get("duration_seconds"), 0, minimum=0),
+                            _safe_int(published, None) if published is not None else None,
+                            _safe_int(ep.get("season_number"), None) if ep.get("season_number") is not None else None,
+                            _safe_int(ep.get("episode_number"), None) if ep.get("episode_number") is not None else None,
+                            1 if ep.get("explicit") else 0,
+                        ),
+                    )
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
             return new_count
 
     def mark_played(self, episode_id, played=True, position_seconds=0):
@@ -601,89 +707,183 @@ class Database:
             }
 
     def import_sync_state(self, state):
-        """Merge portable state, retaining local downloaded file paths."""
-        with self._lock:
-            podcast_ids = {}
-            for podcast in state.get("podcasts", []):
-                podcast_ids[podcast["feed_url"]] = self.upsert_podcast(podcast)
+        """Merge portable state, retaining local downloaded file paths.
 
-            episode_ids = {}
-            for episode in state.get("episodes", []):
-                podcast_id = podcast_ids.get(episode.get("feed_url"))
-                if podcast_id is None:
+        The whole payload is validated before anything is written: only
+        allowlisted settings (clamped), normalized feed URLs, http(s) audio
+        and image URLs, bounded counts/text, and a single transaction.
+        """
+        if not isinstance(state, dict):
+            raise ValueError("Invalid library sync file.")
+        if state.get("version") != 1:
+            raise ValueError("Unsupported library sync version.")
+
+        def _list(name):
+            value = state.get(name, [])
+            if not isinstance(value, list):
+                raise ValueError(f"Invalid library sync file: {name} must be a list.")
+            return value
+
+        podcasts_in = _list("podcasts")
+        episodes_in = _list("episodes")
+        queue_in = _list("queue")
+        listening_in = _list("listening")
+        if (
+            len(podcasts_in) > MAX_SYNC_PODCASTS
+            or len(episodes_in) > MAX_SYNC_EPISODES
+            or len(queue_in) > MAX_SYNC_ITEMS
+            or len(listening_in) > MAX_SYNC_ITEMS
+        ):
+            raise ValueError("Library sync file is too large.")
+
+        podcasts = []
+        for item in podcasts_in:
+            if not isinstance(item, dict):
+                continue
+            try:
+                feed_url = normalize_feed_url(item.get("feed_url", ""))
+            except (ValueError, TypeError):
+                logger.warning("Skipping sync podcast with invalid feed URL")
+                continue
+            podcasts.append({
+                "feed_url": feed_url,
+                "title": _bounded_text(item.get("title"), 500),
+                "author": _bounded_text(item.get("author"), 500),
+                "description": _bounded_text(item.get("description"), 20000),
+                "image_url": _bounded_text(item.get("image_url"), 4000) if is_http_url(item.get("image_url")) else "",
+                "link": _bounded_text(item.get("link"), 4000) if is_http_url(item.get("link")) else "",
+                "language": _bounded_text(item.get("language"), 35),
+                "categories": _bounded_text(item.get("categories"), 500),
+                "explicit": bool(item.get("explicit")),
+            })
+        known_feeds = {podcast["feed_url"] for podcast in podcasts}
+
+        episodes = []
+        for item in episodes_in:
+            if not isinstance(item, dict):
+                continue
+            try:
+                feed_url = normalize_feed_url(item.get("feed_url", ""))
+            except (ValueError, TypeError):
+                continue
+            if feed_url not in known_feeds or not is_http_url(item.get("audio_url")):
+                continue
+            published = item.get("published")
+            episodes.append({
+                "feed_url": feed_url,
+                "guid": _bounded_text(item.get("guid") or item.get("audio_url"), 4000),
+                "title": _bounded_text(item.get("title"), 500),
+                "description": _bounded_text(item.get("description"), 20000),
+                "audio_url": _bounded_text(item.get("audio_url"), 4000),
+                "duration_seconds": _bounded_int(item.get("duration_seconds"), 0, minimum=0),
+                "published": _safe_int(published, None) if published is not None else None,
+                "season_number": _safe_int(item.get("season_number"), None) if item.get("season_number") is not None else None,
+                "episode_number": _safe_int(item.get("episode_number"), None) if item.get("episode_number") is not None else None,
+                "explicit": bool(item.get("explicit")),
+                "played": 1 if item.get("played") else 0,
+                "favorite": 1 if item.get("favorite") else 0,
+                "position_seconds": _bounded_int(item.get("position_seconds"), 0, minimum=0),
+            })
+
+        def _keyed(items):
+            result = []
+            for item in items:
+                if not isinstance(item, dict):
                     continue
-                guid = episode.get("guid") or episode.get("audio_url", "")
-                existing = self.conn.execute(
-                    "SELECT id, played, favorite, position_seconds FROM episodes "
-                    "WHERE podcast_id=? AND guid=?",
-                    (podcast_id, guid),
-                ).fetchone()
-                if existing is None:
-                    self.conn.execute(
-                        """INSERT INTO episodes
-                           (podcast_id, guid, title, description, audio_url,
-                            duration_seconds, published, played, favorite, position_seconds)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            podcast_id,
-                            guid,
-                            episode.get("title", ""),
-                            episode.get("description", ""),
-                            episode.get("audio_url", ""),
-                            int(episode.get("duration_seconds") or 0),
-                            episode.get("published"),
-                            int(episode.get("played") or 0),
-                            int(episode.get("favorite") or 0),
-                            int(episode.get("position_seconds") or 0),
-                        ),
-                    )
-                else:
-                    self.conn.execute(
-                        """UPDATE episodes SET
-                           played=MAX(played, ?), favorite=MAX(favorite, ?),
-                           position_seconds=MAX(position_seconds, ?)
-                           WHERE id=?""",
-                        (
-                            int(episode.get("played") or 0),
-                            int(episode.get("favorite") or 0),
-                            int(episode.get("position_seconds") or 0),
-                            existing["id"],
-                        ),
-                    )
-                row = self.conn.execute(
-                    "SELECT id FROM episodes WHERE podcast_id=? AND guid=?",
-                    (podcast_id, guid),
-                ).fetchone()
-                episode_ids[(episode.get("feed_url"), guid)] = row["id"]
+                try:
+                    feed_url = normalize_feed_url(item.get("feed_url", ""))
+                except (ValueError, TypeError):
+                    continue
+                result.append({
+                    "feed_url": feed_url,
+                    "guid": _bounded_text(item.get("guid"), 4000),
+                    "position": _bounded_int(item.get("position"), 0, minimum=0),
+                    "seconds": _bounded_int(item.get("seconds"), 0, minimum=0),
+                    "completed": 1 if item.get("completed") else 0,
+                    "last_played": _bounded_int(item.get("last_played"), 0, minimum=0),
+                })
+            return result
 
-            for item in state.get("queue", []):
-                episode_id = episode_ids.get((item.get("feed_url"), item.get("guid")))
-                if episode_id is not None:
-                    self.conn.execute(
-                        "INSERT OR IGNORE INTO queue(episode_id, position, added_at) VALUES (?, ?, ?)",
-                        (episode_id, int(item.get("position") or 0), int(time.time())),
-                    )
+        settings = {}
+        raw_settings = state.get("settings", {})
+        if isinstance(raw_settings, dict):
+            for key, bounds in (("playback_rate", (0.5, 3.0)), ("playback_volume", (0.0, 1.0))):
+                try:
+                    value = float(raw_settings[key])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                settings[key] = str(min(bounds[1], max(bounds[0], value)))
 
-            for item in state.get("listening", []):
-                episode_id = episode_ids.get((item.get("feed_url"), item.get("guid")))
-                if episode_id is not None:
-                    self.conn.execute(
-                        """INSERT INTO listening_stats(episode_id, seconds, completed, last_played)
-                           VALUES (?, ?, ?, ?)
-                           ON CONFLICT(episode_id) DO UPDATE SET
-                             seconds=MAX(listening_stats.seconds, excluded.seconds),
-                             completed=MAX(listening_stats.completed, excluded.completed),
-                             last_played=MAX(listening_stats.last_played, excluded.last_played)""",
-                        (
-                            episode_id,
-                            int(item.get("seconds") or 0),
-                            int(item.get("completed") or 0),
-                            int(item.get("last_played") or 0),
-                        ),
-                    )
-            for key, value in state.get("settings", {}).items():
-                self.set_setting(key, value)
-            self.conn.commit()
+        with self._lock:
+            try:
+                podcast_ids = {}
+                for podcast in podcasts:
+                    podcast_ids[podcast["feed_url"]] = self._upsert_podcast_locked(podcast)
+
+                episode_ids = {}
+                for episode in episodes:
+                    podcast_id = podcast_ids[episode["feed_url"]]
+                    guid = episode["guid"]
+                    existing = self.conn.execute(
+                        "SELECT id FROM episodes WHERE podcast_id=? AND guid=?",
+                        (podcast_id, guid),
+                    ).fetchone()
+                    if existing is None:
+                        self.conn.execute(
+                            """INSERT INTO episodes
+                               (podcast_id, guid, title, description, audio_url,
+                                duration_seconds, published, played, favorite, position_seconds,
+                                season_number, episode_number, explicit)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                podcast_id, guid, episode["title"], episode["description"],
+                                episode["audio_url"], episode["duration_seconds"],
+                                episode["published"], episode["played"], episode["favorite"],
+                                episode["position_seconds"], episode["season_number"],
+                                episode["episode_number"], 1 if episode["explicit"] else 0,
+                            ),
+                        )
+                    else:
+                        self.conn.execute(
+                            """UPDATE episodes SET
+                               played=MAX(played, ?), favorite=MAX(favorite, ?),
+                               position_seconds=MAX(position_seconds, ?)
+                               WHERE id=?""",
+                            (episode["played"], episode["favorite"],
+                             episode["position_seconds"], existing["id"]),
+                        )
+                    row = self.conn.execute(
+                        "SELECT id FROM episodes WHERE podcast_id=? AND guid=?",
+                        (podcast_id, guid),
+                    ).fetchone()
+                    episode_ids[(episode["feed_url"], guid)] = row["id"]
+
+                for item in _keyed(queue_in):
+                    episode_id = episode_ids.get((item["feed_url"], item["guid"]))
+                    if episode_id is not None:
+                        self.conn.execute(
+                            "INSERT OR IGNORE INTO queue(episode_id, position, added_at) VALUES (?, ?, ?)",
+                            (episode_id, item["position"], int(time.time())),
+                        )
+
+                for item in _keyed(listening_in):
+                    episode_id = episode_ids.get((item["feed_url"], item["guid"]))
+                    if episode_id is not None:
+                        self.conn.execute(
+                            """INSERT INTO listening_stats(episode_id, seconds, completed, last_played)
+                               VALUES (?, ?, ?, ?)
+                               ON CONFLICT(episode_id) DO UPDATE SET
+                                 seconds=MAX(listening_stats.seconds, excluded.seconds),
+                                 completed=MAX(listening_stats.completed, excluded.completed),
+                                 last_played=MAX(listening_stats.last_played, excluded.last_played)""",
+                            (episode_id, item["seconds"], item["completed"], item["last_played"]),
+                        )
+                for key, value in settings.items():
+                    self._set_setting_locked(key, value)
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
             return len(episode_ids)
 
     def set_position(self, episode_id, position_seconds):
@@ -737,6 +937,7 @@ class Database:
                 self.conn.execute(
                     """UPDATE download_jobs SET url=?, destination_path=?, partial_path=?,
                        status='queued', bytes_downloaded=0, total_bytes=NULL,
+                       etag=NULL, last_modified=NULL,
                        error_kind=NULL, error_message=NULL, updated_at=?
                        WHERE episode_id=?""",
                     (url, str(destination_path), str(partial_path), now, episode_id),
@@ -787,13 +988,16 @@ class Database:
         allowed = {
             "status", "bytes_downloaded", "total_bytes", "attempts",
             "error_kind", "error_message", "position", "url",
-            "destination_path", "partial_path",
+            "destination_path", "partial_path", "etag", "last_modified",
         }
         updates = {key: value for key, value in fields.items() if key in allowed}
         if not updates:
             return False
         updates["updated_at"] = int(time.time())
         with self._lock:
+            if self.conn is None:
+                logger.debug("Ignoring download job update after database close")
+                return False
             assignments = ", ".join(f"{key} = ?" for key in updates)
             values = list(updates.values()) + [episode_id]
             cursor = self.conn.execute(
@@ -821,14 +1025,19 @@ class Database:
     # ---- settings ----
     def get_setting(self, key, default=None):
         with self._lock:
+            if self.conn is None:
+                return default
             row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
             return row["value"] if row else default
 
     def set_setting(self, key, value):
         with self._lock:
-            self.conn.execute(
-                "INSERT INTO settings(key, value) VALUES(?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (key, str(value)),
-            )
+            self._set_setting_locked(key, value)
             self.conn.commit()
+
+    def _set_setting_locked(self, key, value):
+        self.conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )

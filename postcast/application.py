@@ -1,3 +1,4 @@
+import logging
 import threading
 import time
 
@@ -6,8 +7,9 @@ import gi
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, GObject
 
-from .config import APP_ID, APP_NAME, data_dir
+from .config import APP_ID, APP_NAME, data_dir, safe_unlink
 from .database import Database
+from .netfetch import redact_url
 from .async_tasks import AsyncCoordinator
 from .downloader import DownloadManager
 from .artwork import ArtworkCache
@@ -15,6 +17,9 @@ from .feed import fetch_feed
 from .player import Player
 from .ui.playback import Playback
 from .ui.window import MainWindow
+
+
+logger = logging.getLogger(__name__)
 
 
 class PostcastApplication(Adw.Application, GObject.Object):
@@ -28,7 +33,8 @@ class PostcastApplication(Adw.Application, GObject.Object):
         "playback-error": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
         "library-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "queue-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
-        "refresh-finished": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "refresh-finished": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
+        "sleep-timer-changed": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
         "volume-changed": (GObject.SignalFlags.RUN_FIRST, None, (float,)),
         "rate-changed": (GObject.SignalFlags.RUN_FIRST, None, (float,)),
         "chapters-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
@@ -155,27 +161,32 @@ class PostcastApplication(Adw.Application, GObject.Object):
 
         def work():
             notifications = []
+            errors = 0
             for podcast in self.db.podcasts():
                 try:
                     data, episodes = fetch_feed(podcast.feed_url)
                     self.db.upsert_podcast(data)
                     new_count = self.db.sync_episodes(podcast.id, episodes)
                     if notify_new and previous_refresh and new_count:
-                        notifications.append((podcast.title, new_count))
+                        notifications.append((podcast.id, podcast.title, new_count))
                 except Exception:
+                    errors += 1
+                    logger.exception(
+                        "Failed to refresh feed %s", redact_url(podcast.feed_url)
+                    )
                     continue
             self.db.set_setting("last_refresh_at", str(int(time.time())))
             GLib.idle_add(self.refresh_library)
-            GLib.idle_add(self._refresh_finished)
-            for title, count in notifications:
-                GLib.idle_add(self._notify_new_episodes, title, count)
+            GLib.idle_add(self._refresh_finished, errors)
+            for podcast_id, title, count in notifications:
+                GLib.idle_add(self._notify_new_episodes, title, count, podcast_id)
 
         self._refresh_thread = threading.Thread(target=work, daemon=True, name="postcast-refresh")
         self._refresh_thread.start()
         return False
 
-    def _refresh_finished(self):
-        self.emit("refresh-finished")
+    def _refresh_finished(self, errors=0):
+        self.emit("refresh-finished", int(errors or 0))
         return GLib.SOURCE_REMOVE
 
     def refresh_podcast(self, podcast_id):
@@ -184,6 +195,8 @@ class PostcastApplication(Adw.Application, GObject.Object):
             return False
 
         def work():
+            errors = 0
+            podcast = None
             try:
                 podcast = self.db.podcast(podcast_id)
                 if podcast is not None:
@@ -191,9 +204,13 @@ class PostcastApplication(Adw.Application, GObject.Object):
                     self.db.upsert_podcast(data)
                     self.db.sync_episodes(podcast_id, episodes)
             except Exception:
-                pass
+                errors = 1
+                logger.exception(
+                    "Failed to refresh feed %s",
+                    redact_url(podcast.feed_url if podcast else ""),
+                )
             GLib.idle_add(self.refresh_library)
-            GLib.idle_add(self._refresh_finished)
+            GLib.idle_add(self._refresh_finished, errors)
 
         self._refresh_thread = threading.Thread(
             target=work, daemon=True, name="postcast-refresh-feed"
@@ -201,13 +218,16 @@ class PostcastApplication(Adw.Application, GObject.Object):
         self._refresh_thread.start()
         return True
 
-    def _notify_new_episodes(self, podcast_title, count):
+    def _notify_new_episodes(self, podcast_title, count, podcast_id=None):
         if self.db.get_setting("notify_new_episodes", "1") != "1":
             return False
         notification = Gio.Notification.new("New podcast episodes")
         notification.set_body(f"{count} new episode{'s' if count != 1 else ''} from {podcast_title}")
-        notification.set_icon(Gio.ThemedIcon.new("audio-x-generic-symbolic"))
-        self.send_notification("new-episodes", notification)
+        notification.set_icon(Gio.ThemedIcon.new(APP_ID))
+        notification_id = (
+            f"new-episodes-{podcast_id}" if podcast_id is not None else "new-episodes"
+        )
+        self.send_notification(notification_id, notification)
         return False
 
     def do_shutdown(self):
@@ -233,6 +253,18 @@ class PostcastApplication(Adw.Application, GObject.Object):
         if self._db is not None:
             self._db.close()
         Adw.Application.do_shutdown(self)
+
+    # ---------- downloads ----------
+    def delete_download(self, episode):
+        """Unlink an episode's downloaded file under the download dir."""
+        path = getattr(episode, "downloaded_path", "") or ""
+        if not path:
+            return False
+        if not safe_unlink(path, allowed_root=self._download_dir()):
+            return False
+        if getattr(episode, "id", None) is not None:
+            self.db.clear_download(episode.id)
+        return True
 
     # ---------- download toggle ----------
     def download_toggle(self, episode):

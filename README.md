@@ -24,7 +24,7 @@ Built with Python + GObject/Gtk, Libadwaita, and GStreamer.
 - Delete individual downloaded episodes
 - Persistent cross-podcast playback queue
 - Resumable downloads with retry and storage checks
-- Automatic feed refresh and new-episode notifications
+- Feed refresh on launch and every 30 minutes while the app is running, with new-episode notifications
 - OPML subscription backup and restore
 - Listening statistics
 - MPRIS controls for media keys, headsets, and Phosh
@@ -37,8 +37,8 @@ Requirements: Python 3.9+, GTK4, Libadwaita, GStreamer, PyGObject.
 On Alpine / postmarketOS:
 
 ```sh
-sudo apk add gtk4 libadwaita gstreamer gst-plugins-base gst-plugins-good \
-     py3-gobject3 py3-feedparser
+sudo apk add gtk4 libadwaita gstreamer gst-plugins-base gst-plugins-good gst-libav \
+     glib-networking ca-certificates py3-gobject3 py3-feedparser
 ```
 
 Run from source:
@@ -49,28 +49,58 @@ python3 -m postcast
 
 Run the test suite:
 
+On Alpine/postmarketOS use the system package (`sudo apk add py3-feedparser`); elsewhere use a virtualenv:
+
 ```sh
-python3 -m pip install feedparser
+python3 -m venv .venv && source .venv/bin/activate
+pip install feedparser
 python3 -m unittest discover -s tests -v
 ```
 
 ## Packaging for postmarketOS
 
-The included `APKBUILD` builds an `apk` for postmarketOS via `pmbootstrap`:
+### Install the released apk
+
+Download `postcast-<version>-r0.apk` (and `SHA256SUMS` to verify it) from the
+GitHub release, then on the device run:
 
 ```sh
-pmbootstrap build postcast --srcdir=pkg-src/linux-podcast
+apk add --allow-untrusted postcast-<version>-r0.apk
 ```
 
-or copy `postcast`, `data/`, `setup.py`, and `APKBUILD` into a pmaports-style
-package tree and build with `pmbootstrap`.
+Release apks are signed with the pmbootstrap development key unless built by
+pmaports builders, hence `--allow-untrusted`.
+
+### Build from pmaports
+
+The canonical `APKBUILD` in this repo builds from the tagged source archive
+(`v$pkgver`), so push the release tag first, then:
+
+```sh
+mkdir -p testing/postcast   # inside a pmaports checkout (or your fork)
+cp APKBUILD testing/postcast/APKBUILD
+pmbootstrap checksum postcast   # must be a no-op once the tag is published
+pmbootstrap build --arch aarch64 postcast
+```
+
+To build unreleased code, archive HEAD and point `source=` at the local file
+in your pmaports copy only:
+
+```sh
+git archive HEAD -o ../postcast-$pkgver.tar.gz
+```
+
+The GitHub release workflow (`.github/workflows/build.yml`) performs the same
+steps on a `v*` tag and publishes a **draft** release with the apk and
+`SHA256SUMS`; review the draft, smoke-test the apk, then publish it.
+Everyday pushes and PRs run the test workflow (`.github/workflows/tests.yml`).
 
 ## Data locations
 
 | What            | Path                                     |
 |-----------------|------------------------------------------|
 | Database        | `$XDG_DATA_HOME/io.postcast.Postcast/`   |
-| Downloads       | `$HOME/Podcasts/` (configurable)         |
+| Downloads       | `$HOME/Podcasts/` (changeable in Settings) |
 | Artwork cache   | `$XDG_CACHE_HOME/io.postcast.Postcast/`  |
 
 ## License

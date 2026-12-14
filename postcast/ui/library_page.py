@@ -7,6 +7,13 @@ from gi.repository import Adw, Gtk, GLib, Pango
 from .episode_row import EpisodeRow
 
 
+def _accessible_label(widget, label):
+    try:
+        widget.update_property([Gtk.AccessibleProperty.LABEL], [label])
+    except (AttributeError, TypeError):
+        pass
+
+
 class LibraryPage(Adw.NavigationPage):
     _PAGE_SIZE = 40
 
@@ -25,11 +32,13 @@ class LibraryPage(Adw.NavigationPage):
 
         add_btn = Gtk.Button(icon_name="list-add-symbolic")
         add_btn.set_tooltip_text("Add podcast by URL")
+        _accessible_label(add_btn, "Add podcast by URL")
         add_btn.connect("clicked", lambda *_: window.add_dialog())
         header.pack_end(add_btn)
 
         settings_btn = Gtk.Button(icon_name="emblem-system-symbolic")
         settings_btn.set_tooltip_text("Settings")
+        _accessible_label(settings_btn, "Settings")
         settings_btn.connect("clicked", lambda *_: window.open_settings())
         header.pack_end(settings_btn)
 
@@ -55,11 +64,13 @@ class LibraryPage(Adw.NavigationPage):
         actions.set_margin_bottom(8)
         refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic")
         refresh_btn.set_tooltip_text("Refresh all feeds")
+        _accessible_label(refresh_btn, "Refresh all feeds")
         refresh_btn.set_size_request(44, 44)
         refresh_btn.connect("clicked", lambda *_: self._refresh_all())
         actions.append(refresh_btn)
         queue_btn = Gtk.Button(icon_name="view-list-symbolic")
         queue_btn.set_tooltip_text("Playback queue")
+        _accessible_label(queue_btn, "Playback queue")
         queue_btn.set_size_request(44, 44)
         queue_btn.connect("clicked", lambda *_: window.open_queue())
         actions.append(queue_btn)
@@ -72,6 +83,8 @@ class LibraryPage(Adw.NavigationPage):
         scroll = Gtk.ScrolledWindow()
         scroll.set_child(self._listbox)
         scroll.set_vexpand(True)
+        self._scroll = scroll
+        scroll.connect("edge-reached", self._on_edge_reached)
 
         self._status = Adw.StatusPage.new()
         self._status.set_icon_name("audio-x-generic-symbolic")
@@ -81,7 +94,9 @@ class LibraryPage(Adw.NavigationPage):
         )
         find_btn = Gtk.Button(label="Find podcasts")
         find_btn.add_css_class("suggested-action")
+        find_btn.set_size_request(-1, 48)
         find_btn.connect("clicked", lambda *_: window.open_search())
+        self._find_btn = find_btn
         self._status.set_child(find_btn)
 
         stack = Gtk.Stack(vexpand=True)
@@ -91,7 +106,7 @@ class LibraryPage(Adw.NavigationPage):
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         body.set_focusable(True)
-        self.initial_focus_target = body
+        self.initial_focus_target = find_btn
         body.append(tools)
         body.append(actions)
         body.append(stack)
@@ -104,7 +119,24 @@ class LibraryPage(Adw.NavigationPage):
         self._search_entry.grab_focus()
 
     def reset_search_focus(self):
-        self.initial_focus_target.grab_focus()
+        target = self._initial_focus_widget()
+        if target is not None:
+            self.initial_focus_target = target
+            target.grab_focus()
+
+    def _initial_focus_widget(self):
+        if self._stack.get_visible_child_name() == "empty":
+            return self._find_btn
+        child = self._listbox.get_first_child()
+        return child if child is not None else self._find_btn
+
+    def _on_edge_reached(self, _scroll, _pos):
+        if self._load_more_button is None:
+            return
+        query = self._search_entry.get_text().strip()
+        if not query:
+            return
+        self._load_next_search_page(query, self._search_generation, "all")
 
 
     def refresh(self):
@@ -206,7 +238,9 @@ class LibraryPage(Adw.NavigationPage):
         if generation != self._search_generation:
             return GLib.SOURCE_REMOVE
         for episode, podcast in results[index : index + 10]:
-            self._listbox.append(EpisodeRow(self.window, episode, podcast))
+            self._listbox.append(
+                EpisodeRow(self.window, episode, podcast, show_podcast=True)
+            )
         index += 10
         if index < len(results):
             GLib.idle_add(
@@ -215,6 +249,7 @@ class LibraryPage(Adw.NavigationPage):
             return GLib.SOURCE_REMOVE
         if len(results) == self._PAGE_SIZE:
             self._load_more_button = Gtk.Button(label="Load more episodes")
+            self._load_more_button.set_size_request(-1, 48)
             self._load_more_button.set_margin_top(8)
             self._load_more_button.set_margin_bottom(16)
             self._load_more_button.connect(

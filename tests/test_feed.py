@@ -1,3 +1,4 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,6 +59,27 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(_duration_to_seconds("42"), 42)
         self.assertEqual(_duration_to_seconds("not-a-duration"), 0)
 
+    def test_duration_handles_fractional_and_malformed_values(self):
+        self.assertEqual(_duration_to_seconds("0:00:10.6"), 11)
+        self.assertEqual(_duration_to_seconds("12:34.4"), 754)
+        self.assertEqual(_duration_to_seconds("ab:cd"), 0)
+        self.assertEqual(_duration_to_seconds("1:02:03.5"), 3724)
+        self.assertEqual(_duration_to_seconds("-5"), 0)
+        self.assertEqual(_duration_to_seconds("1:2:3:4"), 0)
+        self.assertEqual(_duration_to_seconds(None), 0)
+
+    def test_normalize_feed_url_ipv6_and_empty_host(self):
+        self.assertEqual(
+            normalize_feed_url("http://[::1]:8080/feed.xml"),
+            "http://[::1]:8080/feed.xml",
+        )
+        for value in ("http://:8080/feed.xml", "http://exa mple.test/feed.xml"):
+            with self.assertRaises(ValueError):
+                normalize_feed_url(value)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("feedparser"), "feedparser is not installed"
+    )
     def test_feed_parser_normalizes_podcast_and_episode(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "feed.xml"
@@ -107,6 +129,37 @@ class FeedTests(unittest.TestCase):
                 ],
             ),
             "https://example.test/audio.mp3",
+        )
+
+    def test_audio_fallback_link_must_look_like_audio(self):
+        self.assertEqual(
+            resolve_audio_url(
+                "https://example.test/feed.xml", [], "https://example.test/episode-page"
+            ),
+            "",
+        )
+        self.assertEqual(
+            resolve_audio_url(
+                "https://example.test/feed.xml", [], "https://example.test/episode.mp3"
+            ),
+            "https://example.test/episode.mp3",
+        )
+        self.assertEqual(
+            resolve_audio_url(
+                "https://example.test/feed.xml",
+                [{"href": "episode.bin", "type": "application/octet-stream"}],
+            ),
+            "https://example.test/episode.bin",
+        )
+
+    def test_artwork_rejects_non_http_urls(self):
+        self.assertEqual(
+            _get_artwork({"image": {"href": "file:///tmp/secret.jpg"}}, "https://example.test/"),
+            "",
+        )
+        self.assertEqual(
+            _get_artwork({"image": {"href": "https://example.test/art.jpg"}}, "https://example.test/"),
+            "https://example.test/art.jpg",
         )
 
 

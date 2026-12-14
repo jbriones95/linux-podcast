@@ -11,6 +11,32 @@ def _accessible_label(widget, label):
         pass
 
 
+_SEEK_CSS = b"""
+scale.seekbar { min-height: 44px; }
+scale.seekbar trough { min-height: 4px; }
+scale.seekbar slider { min-width: 20px; min-height: 20px; }
+"""
+
+
+def _install_seek_css(widget):
+    widget.add_css_class("seekbar")
+    provider = Gtk.CssProvider()
+    load = getattr(provider, "load_from_string", None)
+    try:
+        if callable(load):
+            load(_SEEK_CSS.decode())
+        else:
+            provider.load_from_data(_SEEK_CSS)
+    except Exception:
+        try:
+            provider.load_from_data(_SEEK_CSS)
+        except Exception:
+            return
+    widget.get_style_context().add_provider(
+        provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+
 class PlayerBar(Gtk.Box):
     """Compact bottom bar showing currently playing episode + controls."""
 
@@ -24,7 +50,8 @@ class PlayerBar(Gtk.Box):
         self.seek = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 0.01)
         self.seek.set_draw_value(False)
         self.seek.set_hexpand(True)
-        self.seek.set_size_request(-1, 2)
+        self.seek.set_size_request(-1, 44)
+        _install_seek_css(self.seek)
         _accessible_label(self.seek, "Playback position")
         self.seek.connect("value-changed", self._on_seek)
         self.seek_gesture = Gtk.GestureDrag.new()
@@ -89,16 +116,22 @@ class PlayerBar(Gtk.Box):
         title_box.set_hexpand(True)
         title_box.append(self.title_label)
         title_box.append(self.podcast_label)
-        _accessible_label(title_box, "Open expanded player")
-        _accessible_label(self.art, "Podcast artwork; open expanded player")
 
-        for widget in (self.art, title_box, self.time_label):
-            gesture = Gtk.GestureClick.new()
-            gesture.connect("released", self._on_open_full_player)
-            widget.add_controller(gesture)
+        self.open_btn = Gtk.Button()
+        self.open_btn.set_size_request(-1, 48)
+        self.open_btn.set_hexpand(True)
+        self.open_btn.add_css_class("flat")
+        _accessible_label(self.open_btn, "Open player")
+        self.open_btn.connect("clicked", lambda *_: self.window.open_now_playing())
+        open_content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        open_content.append(self.art)
+        open_content.append(title_box)
+        chevron = Gtk.Image(icon_name="go-up-symbolic")
+        chevron.set_valign(Gtk.Align.CENTER)
+        open_content.append(chevron)
+        self.open_btn.set_child(open_content)
 
-        self.row.append(self.art)
-        self.row.append(title_box)
+        self.row.append(self.open_btn)
         self.row.append(self.time_label)
         self.row.append(self._btn_previous)
         self.row.append(self._btn_play)
@@ -170,10 +203,6 @@ class PlayerBar(Gtk.Box):
     def _on_play_clicked(self, btn):
         self.app.playback.toggle()
 
-    def _on_open_full_player(self, gesture, n_press, x, y):
-        if n_press == 1:
-            self.window.open_now_playing()
-
     def update_layout(self, width):
         """Reduce compact controls when portrait width cannot fit them well."""
         mode = "narrow" if width > 0 and width < 400 else "regular"
@@ -182,8 +211,6 @@ class PlayerBar(Gtk.Box):
         self._compact_width = mode
         narrow = mode == "narrow"
         self._btn_previous.set_visible(not narrow)
-        self._btn_next.set_visible(not narrow)
-        self.time_label.set_visible(not narrow)
 
     def _set_seek_from_x(self, x):
         width = self.seek.get_width()
@@ -308,6 +335,8 @@ class PlayerSheet(Gtk.Overlay):
         self.seek = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 0.01)
         self.seek.set_draw_value(False)
         self.seek.set_hexpand(True)
+        self.seek.set_size_request(-1, 44)
+        _install_seek_css(self.seek)
         _accessible_label(self.seek, "Playback position")
         self.seek.connect("value-changed", lambda *_: None)
         seek_gesture = Gtk.GestureDrag.new()
@@ -371,6 +400,10 @@ class PlayerSheet(Gtk.Overlay):
         _accessible_label(self.sleep, "Sleep timer")
         self.sleep.connect("notify::selected", self._on_sleep_changed)
         sleep_row.append(self.sleep)
+        self.sleep_chip = Gtk.Label(label="")
+        self.sleep_chip.add_css_class("dim-label")
+        self.sleep_chip.set_visible(False)
+        sleep_row.append(self.sleep_chip)
         settings.append(sleep_row)
         content.append(settings)
 
@@ -393,7 +426,8 @@ class PlayerSheet(Gtk.Overlay):
         self.app.connect("volume-changed", self._on_volume_changed)
         self.app.connect("rate-changed", self._on_rate_changed)
         self.app.connect("chapters-changed", self._on_chapters_changed)
-        self.app.connect("chapter-changed", self._on_chapters_changed)
+        self.app.connect("chapter-changed", self._highlight_chapters)
+        self.app.connect("sleep-timer-changed", self._on_sleep_timer_changed)
 
     def _add_icon_button(self, box, icon, tooltip, callback, suggested=False):
         button = Gtk.Button(icon_name=icon)
@@ -420,6 +454,7 @@ class PlayerSheet(Gtk.Overlay):
         self.title.set_text(episode.title or "Unknown episode")
         self.podcast.set_text(podcast.title if podcast else "")
         self.description.set_text(episode.description or "")
+        self._update_sleep_chip(self.app.playback.sleep_remaining())
         self._render_chapters()
         if podcast:
             self.app.artwork.load(
@@ -475,6 +510,16 @@ class PlayerSheet(Gtk.Overlay):
         if self.get_visible():
             self._render_chapters()
 
+    def _highlight_chapters(self, *_args):
+        active = self.app.playback.active_chapter()
+        for chapter, button in self._chapter_rows:
+            if active is not None and chapter == active:
+                button.add_css_class("suggested-action")
+                button.add_css_class("chapter-active")
+            else:
+                button.remove_css_class("suggested-action")
+                button.remove_css_class("chapter-active")
+
     def _render_chapters(self):
         while (child := self.chapter_list.get_first_child()) is not None:
             self.chapter_list.remove(child)
@@ -492,6 +537,7 @@ class PlayerSheet(Gtk.Overlay):
             )
             self.chapter_list.append(button)
             self._chapter_rows.append((chapter, button))
+        self._highlight_chapters()
 
     def _set_seek_from_x(self, x):
         width = self.seek.get_width()
@@ -533,6 +579,20 @@ class PlayerSheet(Gtk.Overlay):
     def _on_sleep_changed(self, dropdown, _param):
         minutes = self.sleep_values[dropdown.get_selected()]
         self.app.playback.set_sleep_timer(minutes)
+        self._update_sleep_chip(self.app.playback.sleep_remaining())
+
+    def _on_sleep_timer_changed(self, _app, remaining):
+        self._update_sleep_chip(remaining)
+
+    def _update_sleep_chip(self, remaining):
+        if remaining and remaining > 0:
+            minutes, seconds = divmod(int(remaining), 60)
+            self.sleep_chip.set_text(f"Sleep in {minutes}:{seconds:02d}")
+            self.sleep_chip.set_visible(True)
+        else:
+            self.sleep_chip.set_visible(False)
+            if self.sleep.get_selected() != 0:
+                self.sleep.set_selected(0)
 
     def _on_drag_end(self, _gesture, offset_x, offset_y):
         if offset_y > 70 and abs(offset_y) > abs(offset_x):

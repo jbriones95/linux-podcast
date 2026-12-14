@@ -19,7 +19,7 @@ jobs:
           python3 -m venv /tmp/pmbvenv
           source /tmp/pmbvenv/bin/activate
           git clone -q --depth 1 \
-            https://gitlab.postmarketos.org/postMarketOS/pmbootstrap.git \
+            https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git \
             /tmp/pmbootstrap
           pip install -q -e /tmp/pmbootstrap
           sudo apt-get update -qq
@@ -30,10 +30,10 @@ jobs:
       - name: Stage package sources
         run: |
           set -euo pipefail
-          git clone -q --depth 1 https://gitlab.postmarketos.org/postMarketOS/pmaports.git /tmp/pmaports
-           mkdir -p /tmp/pmaports/main/postcast
-           cp APKBUILD /tmp/pmaports/main/postcast/APKBUILD
-           sed -i 's/^pkgrel=0/pkgrel=1/' /tmp/pmaports/main/postcast/APKBUILD
+          git clone -q --depth 1 https://gitlab.postmarketos.org/postmarketOS/pmaports.git /tmp/pmaports
+          mkdir -p /tmp/pmaports/testing/postcast
+          cp APKBUILD /tmp/pmaports/testing/postcast/APKBUILD
+          sed -i 's/^pkgrel=.*/pkgrel=99/' /tmp/pmaports/testing/postcast/APKBUILD
 
       - name: Run tests and package checks
         run: |
@@ -57,13 +57,17 @@ jobs:
         run: |
           set -euo pipefail
           source /tmp/pmbvenv/bin/activate
-           cd /tmp/pmaports/main/postcast
+          cd /tmp/pmaports/testing/postcast
           pmbootstrap -p /tmp/pmaports -w /tmp/pmbwork checksum postcast
-          pmbootstrap -p /tmp/pmaports -w /tmp/pmbwork \
-            build --arch aarch64 --force postcast
+          if ! pmbootstrap -p /tmp/pmaports -w /tmp/pmbwork build --arch aarch64 --force postcast; then
+            echo "===== pmbootstrap build log ====="
+            pmbootstrap -p /tmp/pmaports -w /tmp/pmbwork log || true
+            exit 1
+          fi
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: postcast-debug-apk
-          path: /tmp/pmbwork/packages/**/*.apk
+          retention-days: 7
+          path: /tmp/pmbwork/packages/**/postcast-*-r99.apk

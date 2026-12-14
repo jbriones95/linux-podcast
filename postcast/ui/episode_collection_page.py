@@ -53,9 +53,13 @@ class EpisodeCollectionPage(Adw.NavigationPage):
             list_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             list_content.append(self._listview)
             self._model_footer = Gtk.Button(label="Load more episodes")
+            self._model_footer.set_size_request(-1, 48)
             self._model_footer.set_margin_top(8)
             self._model_footer.set_margin_bottom(16)
             self._model_footer.set_visible(False)
+            self._model_footer.connect(
+                "clicked", lambda *_: self._load_next_page(self._generation)
+            )
             list_content.append(self._model_footer)
         else:
             self._listview = None
@@ -87,15 +91,34 @@ class EpisodeCollectionPage(Adw.NavigationPage):
             if mode == "downloaded"
             else "Favorite episodes will appear here."
         )
+        status_actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        status_actions.set_halign(Gtk.Align.CENTER)
+        self._status_cta = Gtk.Button(label="Find podcasts")
+        self._status_cta.add_css_class("suggested-action")
+        self._status_cta.set_size_request(-1, 48)
+        self._status_cta.connect(
+            "clicked", lambda *_: window.switch_section("shows")
+        )
+        self._status_retry = Gtk.Button(label="Retry")
+        self._status_retry.add_css_class("suggested-action")
+        self._status_retry.set_size_request(-1, 48)
+        self._status_retry.set_visible(False)
+        self._status_retry.connect("clicked", lambda *_: self.refresh())
+        status_actions.append(self._status_cta)
+        status_actions.append(self._status_retry)
+        self._status.set_child(status_actions)
         self._stack = Gtk.Stack(vexpand=True)
         self._stack.add_named(self._status, "empty")
         scroll = Gtk.ScrolledWindow(vexpand=True)
+        self._scroll = scroll
         scroll.set_child(list_content)
+        scroll.connect("edge-reached", self._on_edge_reached)
         self._stack.add_named(scroll, "list")
         toolbar.set_content(self._stack)
         self.set_child(toolbar)
         self._offset = 0
         self._generation = 0
+        self._loading = False
         self._current_date = None
         self._load_more_button = None
         if self._model is not None:
@@ -117,12 +140,27 @@ class EpisodeCollectionPage(Adw.NavigationPage):
         self._load_more_button = None
         self._load_page(generation)
 
+    def _show_status(self, error=False):
+        self._stack.set_visible_child_name("empty")
+        self._status_retry.set_visible(error)
+        self._status_cta.set_visible(not error)
+
+    def _on_edge_reached(self, _scroll, _pos):
+        if self._loading or self._load_more_button is None:
+            return
+        if self._model is not None and not self._model_footer.get_visible():
+            return
+        self._load_next_page(self._generation)
+
     def _load_page(self, generation):
         offset = self._offset
+        self._loading = True
 
         def work():
             if self.mode == "new":
-                return self.app.db.recent_episodes(limit=self._PAGE_SIZE, offset=offset)
+                return self.app.db.recent_episodes(
+                    limit=self._PAGE_SIZE, offset=offset, unplayed_only=True
+                )
             if self.mode == "downloaded":
                 return self.app.db.search_episodes(
                     downloaded_only=True, limit=self._PAGE_SIZE, offset=offset
@@ -132,12 +170,14 @@ class EpisodeCollectionPage(Adw.NavigationPage):
             )
 
         def done(results):
+            if generation == self._generation:
+                self._loading = False
             if generation != self._generation:
                 return
             if isinstance(results, Exception):
-                self._stack.set_visible_child_name("empty")
                 self._status.set_title("Could not load episodes")
                 self._status.set_description("Try refreshing again.")
+                self._show_status(error=True)
                 return
             self._render_page(results, generation)
 
@@ -151,7 +191,7 @@ class EpisodeCollectionPage(Adw.NavigationPage):
     def _render_page(self, results, generation):
         if not results:
             if self._offset == 0:
-                self._stack.set_visible_child_name("empty")
+                self._show_status()
             return
         self._stack.set_visible_child_name("list")
         self._offset += len(results)
@@ -186,13 +226,13 @@ class EpisodeCollectionPage(Adw.NavigationPage):
         if len(results) == self._PAGE_SIZE:
             if self._model is None:
                 self._load_more_button = Gtk.Button(label="Load more episodes")
+                self._load_more_button.set_size_request(-1, 48)
                 self._load_more_button.set_margin_top(8)
                 self._load_more_button.set_margin_bottom(16)
                 self._load_more_button.connect("clicked", lambda *_: self._load_next_page(generation))
                 self._listbox.append(self._load_more_button)
             else:
                 self._load_more_button.set_visible(True)
-                self._load_more_button.connect("clicked", lambda *_: self._load_next_page(generation))
         return GLib.SOURCE_REMOVE
 
     def _load_next_page(self, generation):

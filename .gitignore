@@ -7,9 +7,18 @@ dist/
 *.db
 *.db-wal
 *.db-shm
+*.db.corrupt-*
 .DS_Store
 
 # build/package artifacts (rebuilt by the release workflow)
 *.apk
+*.tar.gz
+*.whl
 *-tmp/
 .apk-build/
+pkg-src/
+.pytest_cache/
+
+# personal VM build scripts (kept locally, not shipped)
+.pmb-*.sh
+/postcast_build.sh

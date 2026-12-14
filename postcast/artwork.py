@@ -1,7 +1,9 @@
 import hashlib
+import logging
 import os
 import threading
-import urllib.request
+import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 import gi
@@ -12,36 +14,44 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib
 
 from .config import USER_AGENT, artwork_cache_dir
+from .netfetch import fetch_bytes, is_http_url
 
+logger = logging.getLogger(__name__)
 
 MAX_ARTWORK_BYTES = 8 * 1024 * 1024
+MAX_CACHED_TEXTURES = 48
+FAILURE_TTL_SECONDS = 3600
 
 
 class ArtworkCache:
     """Download and decode artwork away from the GTK main loop."""
 
     def __init__(self):
-        self._mem = {}
+        self._mem = OrderedDict()
         self._pending = {}
-        self._failed = set()
+        self._failed = {}
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="postcast-art")
         self.dir = artwork_cache_dir()
 
     def load(self, url, size, on_ready):
         """Call on_ready(texture|None) on the GTK main thread."""
-        if not url:
+        if not url or not is_http_url(url):
             GLib.idle_add(on_ready, None)
             return
         key = (url, int(size))
-        if key in self._mem:
-            GLib.idle_add(on_ready, self._mem[key])
-            return
-        if key in self._failed:
-            GLib.idle_add(on_ready, None)
-            return
-
         with self._lock:
+            if key in self._mem:
+                self._mem.move_to_end(key)
+                texture = self._mem[key]
+                GLib.idle_add(on_ready, texture)
+                return
+            failed_at = self._failed.get(key)
+            if failed_at is not None and time.time() - failed_at < FAILURE_TTL_SECONDS:
+                GLib.idle_add(on_ready, None)
+                return
+            if failed_at is not None:
+                del self._failed[key]
             if key in self._pending:
                 self._pending[key].append(on_ready)
                 return
@@ -72,26 +82,18 @@ class ArtworkCache:
         return self.dir / f"{digest}-{size}.png"
 
     def _fetch_worker(self, url, source, size, key):
-        data = bytearray()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=20) as response:
-                length = response.headers.get("Content-Length")
-                if length and int(length) > MAX_ARTWORK_BYTES:
-                    raise ValueError("artwork is too large")
-                while True:
-                    chunk = response.read(64 * 1024)
-                    if not chunk:
-                        break
-                    data.extend(chunk)
-                    if len(data) > MAX_ARTWORK_BYTES:
-                        raise ValueError("artwork is too large")
+            data, _ = fetch_bytes(
+                url, MAX_ARTWORK_BYTES, timeout=20,
+                headers={"User-Agent": USER_AGENT},
+            )
             source.parent.mkdir(parents=True, exist_ok=True)
             temporary = source.with_suffix(f".{threading.get_ident()}.tmp")
             temporary.write_bytes(data)
             os.replace(temporary, source)
             self._decode_worker(source, size, key)
         except Exception:
+            logger.debug("Artwork fetch failed for %s", key[0], exc_info=True)
             self._finish(key, None, failed=True)
 
     def _decode_worker(self, source, size, key):
@@ -106,23 +108,28 @@ class ArtworkCache:
             with self._lock:
                 callbacks = self._pending.pop(key, [])
             texture = None
+            failed_result = failed
             if pixbuf is not None:
                 try:
                     texture = Gdk.Texture.new_for_pixbuf(pixbuf)
-                    self._mem[key] = texture
                 except Exception:
+                    logger.exception("Could not create artwork texture")
                     failed_result = True
                 else:
                     failed_result = False
-            else:
-                failed_result = True
-            if failed or failed_result:
-                self._failed.add(key)
+                    with self._lock:
+                        self._mem[key] = texture
+                        self._mem.move_to_end(key)
+                        while len(self._mem) > MAX_CACHED_TEXTURES:
+                            self._mem.popitem(last=False)
+            if failed_result:
+                with self._lock:
+                    self._failed[key] = time.time()
             for callback in callbacks:
                 try:
                     callback(texture)
                 except Exception:
-                    pass
+                    logger.exception("Artwork callback failed")
             return GLib.SOURCE_REMOVE
 
         GLib.idle_add(deliver)
@@ -137,8 +144,9 @@ class ArtworkCache:
         return pixbuf.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
 
     def clear(self):
-        self._mem.clear()
-        self._failed.clear()
+        with self._lock:
+            self._mem.clear()
+            self._failed.clear()
         try:
             for path in self.dir.glob("*"):
                 path.unlink()

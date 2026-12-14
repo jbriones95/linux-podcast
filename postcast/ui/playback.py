@@ -5,6 +5,15 @@ from gi.repository import Gst, GLib
 
 from ..player import Player
 from ..chapters import active_chapter
+from ..playback_policy import next_after_finish
+
+
+def _clamped_setting(db, key, default, minimum, maximum):
+    try:
+        value = float(db.get_setting(key, default))
+    except (TypeError, ValueError):
+        value = float(default)
+    return max(minimum, min(maximum, value))
 
 
 class Playback:
@@ -25,10 +34,12 @@ class Playback:
         self._error_retry_attempts = 0
         self._retrying_after_error = False
         self._sleep_source = None
+        self._sleep_remaining = 0
+        self._volume_write_source = None
         self._chapters = []
         self._active_chapter = None
-        self._rate = float(self.db.get_setting("playback_rate", 1.0))
-        self._volume = float(self.db.get_setting("playback_volume", 1.0))
+        self._rate = _clamped_setting(self.db, "playback_rate", 1.0, 0.5, 3.0)
+        self._volume = _clamped_setting(self.db, "playback_volume", 1.0, 0.0, 1.0)
         self.player.set_volume(self._volume)
         self._load_queue()
 
@@ -38,9 +49,12 @@ class Playback:
         player.connect("state-changed", self._on_state)
         player.connect("finished", self._on_finished)
         player.connect("error", self._on_error)
+        player.connect("chapters", self._on_player_chapters)
 
     # ---------- public ----------
     def set_source(self, podcast, episode, queue=None):
+        if podcast is None and episode is not None:
+            podcast = self.db.podcast(episode.podcast_id)
         self.podcast = podcast
         self.episode = episode
         self._last_listen_position = episode.position_seconds
@@ -70,6 +84,9 @@ class Playback:
 
     def chapters(self):
         return tuple(self._chapters)
+
+    def active_chapter(self):
+        return self._active_chapter
 
     def jump_to_chapter(self, chapter):
         if chapter not in self._chapters:
@@ -144,35 +161,70 @@ class Playback:
 
     def set_volume(self, value):
         self._volume = max(0.0, min(1.0, float(value)))
-        self.db.set_setting("playback_volume", self._volume)
         self.player.set_volume(self._volume)
         self.app.emit("volume-changed", self._volume)
+        # Playback follows the slider immediately; persist debounced.
+        if self._volume_write_source is not None:
+            GLib.source_remove(self._volume_write_source)
+        self._volume_write_source = GLib.timeout_add(500, self._flush_volume_setting)
+
+    def _flush_volume_setting(self):
+        self._volume_write_source = None
+        self.db.set_setting("playback_volume", self._volume)
+        return GLib.SOURCE_REMOVE
 
     def volume(self):
         return self._volume
 
     def set_sleep_timer(self, minutes):
-        self.cancel_sleep_timer()
+        self._clear_sleep_timer()
         if minutes:
-            self._sleep_source = GLib.timeout_add_seconds(
-                int(minutes) * 60, self._sleep_expired
-            )
+            self._sleep_remaining = int(minutes) * 60
+            self._sleep_source = GLib.timeout_add(1000, self._sleep_tick)
+            self.app.emit("sleep-timer-changed", self._sleep_remaining)
 
-    def cancel_sleep_timer(self):
+    def _clear_sleep_timer(self):
         if self._sleep_source is not None:
             GLib.source_remove(self._sleep_source)
             self._sleep_source = None
+        self._sleep_remaining = 0
+
+    def cancel_sleep_timer(self):
+        had_timer = bool(self._sleep_source is not None or self._sleep_remaining)
+        self._clear_sleep_timer()
+        if had_timer:
+            self.app.emit("sleep-timer-changed", 0)
+
+    def sleep_remaining(self):
+        return self._sleep_remaining
+
+    def _sleep_tick(self):
+        if self._sleep_remaining <= 0:
+            self._sleep_source = None
+            return GLib.SOURCE_REMOVE
+        if not self.player.is_playing():
+            return True
+        self._sleep_remaining -= 1
+        if self._sleep_remaining <= 0:
+            return self._sleep_expired()
+        self.app.emit("sleep-timer-changed", self._sleep_remaining)
+        return True
 
     def _sleep_expired(self):
         self._sleep_source = None
+        self._sleep_remaining = 0
         self.pause()
         self.app.toast("Sleep timer ended.")
+        self.app.emit("sleep-timer-changed", 0)
         return GLib.SOURCE_REMOVE
 
     def shutdown(self):
         """Persist the current position before the application exits."""
         self._save_position()
         self.cancel_sleep_timer()
+        if self._volume_write_source is not None:
+            GLib.source_remove(self._volume_write_source)
+            self._flush_volume_setting()
         self.player.close()
 
     # ---------- queue ----------
@@ -301,16 +353,40 @@ class Playback:
     def _on_state(self, state):
         self.app.emit("playback-state", state)
 
+    def _on_player_chapters(self, chapters):
+        self.set_chapters(chapters)
+
     def _on_finished(self):
-        if self.episode:
-            if self.db.is_queued(self.episode.id):
-                self.db.remove_from_queue(self.episode.id)
+        finished = self.episode
+        successor = None
+        was_queued_last = False
+        if finished:
+            self._load_queue()
+            queue_ids = [episode.id for _podcast, episode in self._queue]
+            successor_id = next_after_finish(queue_ids, finished.id)
+            if successor_id is not None:
+                for item in self._queue:
+                    if item[1].id == successor_id:
+                        successor = item
+                        break
+            was_queued_last = (
+                bool(queue_ids)
+                and finished.id in queue_ids
+                and successor_id is None
+            )
+            if self.db.is_queued(finished.id):
+                self.db.remove_from_queue(finished.id)
                 self._load_queue()
                 self.app.queue_changed()
-            self.db.mark_played(self.episode.id, True, 0)
-            self.db.record_listening(self.episode.id, 0, completed=True)
-            self.app.emit("episode-finished", self.episode.id)
-        # auto-advance
+            self.db.mark_played(finished.id, True, 0)
+            self.db.record_listening(finished.id, 0, completed=True)
+            self.app.emit("episode-finished", finished.id)
+        if successor is not None:
+            self.play_episode(successor[0], successor[1])
+            return
+        if was_queued_last and self._queue:
+            # Finished episode was last in a non-empty queue; do not wrap.
+            return
         self.play_next()
 
     def _on_error(self, err):

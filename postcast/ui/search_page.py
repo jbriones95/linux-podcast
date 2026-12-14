@@ -38,8 +38,19 @@ class SearchPage(Adw.NavigationPage):
         self.rss_button.set_size_request(72, 48)
         self.rss_button.connect("clicked", self._on_rss_add)
         self.rss_entry.connect("activate", self._on_rss_add)
+        paste_btn = Gtk.Button(label="Paste")
+        paste_btn.set_size_request(-1, 48)
+        paste_btn.set_tooltip_text("Paste RSS feed URL")
+        try:
+            paste_btn.update_property(
+                [Gtk.AccessibleProperty.LABEL], ["Paste RSS feed URL"]
+            )
+        except (AttributeError, TypeError):
+            pass
+        paste_btn.connect("clicked", self._on_paste_rss)
         rss_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         rss_row.append(self.rss_entry)
+        rss_row.append(paste_btn)
         rss_row.append(self.rss_button)
 
         controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -55,6 +66,7 @@ class SearchPage(Adw.NavigationPage):
         self._listbox = Gtk.ListBox()
         self._listbox.set_selection_mode(Gtk.SelectionMode.NONE)
         self._listbox.set_vexpand(True)
+        self._listbox.connect("row-activated", self._on_row_activated)
 
         self._status = Adw.StatusPage.new()
         self._status.set_icon_name("system-search-symbolic")
@@ -81,6 +93,13 @@ class SearchPage(Adw.NavigationPage):
     def _on_rss_pressed(self, _gesture, _n_press, _x, _y):
         self.rss_entry.set_focusable(True)
         self.rss_entry.grab_focus()
+
+    def _on_paste_rss(self, *args):
+        self.rss_entry.grab_focus()
+        try:
+            self.rss_entry.emit("paste-clipboard")
+        except Exception:
+            self.window.toast("Clipboard paste unavailable.")
 
     def _on_rss_add(self, *_args):
         try:
@@ -186,6 +205,8 @@ class SearchPage(Adw.NavigationPage):
             sub_btn.set_halign(Gtk.Align.END)
             box.append(sub_btn)
 
+            row._search_item = item
+            row._subscribe_btn = sub_btn
             row.set_child(box)
             self._listbox.append(row)
 
@@ -195,18 +216,90 @@ class SearchPage(Adw.NavigationPage):
                 image.set_from_paintable(texture)
         return cb
 
-    def _subscribe(self, row, feed_url, button, fallback_image_url=""):
+    def _subscribe(
+        self, row, feed_url, button, fallback_image_url="", also_button=None
+    ):
         button.set_sensitive(False)
         button.set_label("Subscribing…")
+        if also_button is not None and also_button is not button:
+            also_button.set_sensitive(False)
+            also_button.set_label("Subscribing…")
 
         def done(podcast_id, err):
             if err:
                 button.set_sensitive(True)
                 button.set_label("Try again")
+                if also_button is not None and also_button is not button:
+                    also_button.set_sensitive(True)
+                    also_button.set_label("Try again")
                 self.window.toast(f"Could not subscribe: {err.get('error','')}")
                 return
             button.set_label("Subscribed")
             button.remove_css_class("suggested-action")
             button.add_css_class("success")
+            if also_button is not None and also_button is not button:
+                also_button.set_label("Subscribed")
+                also_button.remove_css_class("suggested-action")
+                also_button.add_css_class("success")
 
-        self.window._subscribe(feed_url, done, fallback_image_url)
+        self.window._subscribe(
+            feed_url, done, fallback_image_url, navigate=False
+        )
+
+    def _on_row_activated(self, _listbox, row):
+        item = getattr(row, "_search_item", None)
+        if item is None:
+            return
+        self._open_preview(row, item)
+
+    def _open_preview(self, row, item):
+        title = item.get("title") or "Unknown podcast"
+        author = item.get("author") or ""
+        meta = " · ".join(
+            part
+            for part in (author, f"{item.get('track_count', 0)} episodes")
+            if part
+        )
+        dialog = Adw.AlertDialog.new(title, meta or "Podcast")
+        dialog.add_response("close", "Close")
+        dialog.set_default_response("close")
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        art = Gtk.Image(icon_name="audio-x-generic-symbolic", pixel_size=96)
+        art.set_size_request(96, 96)
+        art.set_halign(Gtk.Align.CENTER)
+        if item.get("image_url"):
+            self.app.artwork.load(item["image_url"], 192, self._art_cb(art))
+        content.append(art)
+        heading = Gtk.Label(label=title)
+        heading.set_wrap(True)
+        heading.set_xalign(0.5)
+        heading.add_css_class("title-2")
+        content.append(heading)
+        if author:
+            author_label = Gtk.Label(label=author)
+            author_label.add_css_class("dim-label")
+            content.append(author_label)
+        genre = item.get("description") or ""
+        if genre:
+            genre_label = Gtk.Label(label=genre)
+            genre_label.set_wrap(True)
+            genre_label.add_css_class("dim-label")
+            content.append(genre_label)
+        preview_btn = Gtk.Button(label="Subscribe")
+        preview_btn.add_css_class("suggested-action")
+        preview_btn.set_size_request(-1, 48)
+        preview_btn.set_halign(Gtk.Align.CENTER)
+        preview_btn.connect(
+            "clicked",
+            lambda *_: self._subscribe(
+                row,
+                item["feed_url"],
+                preview_btn,
+                item.get("image_url", ""),
+                also_button=getattr(row, "_subscribe_btn", None),
+            ),
+        )
+        content.append(preview_btn)
+        dialog.set_extra_child(content)
+        dialog.present(self.window)

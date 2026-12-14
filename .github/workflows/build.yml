@@ -9,6 +9,11 @@ on:
 permissions:
   contents: write
 
+env:
+  # Pinned for reproducible release builds (update deliberately).
+  PMBOOTSTRAP_REF: "6de4f20a7144e69f06094a0b7f01c4f333831ce4"
+  PMAPORTS_REF: "934e445a719c210094b1327f3111d093580c8e43"
+
 jobs:
   build-apk:
     runs-on: ubuntu-24.04
@@ -16,36 +21,46 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Read package version
+        run: |
+          set -euo pipefail
+          echo "PKGVER=$(sed -n 's/^pkgver=//p' APKBUILD | head -n1)" >> "$GITHUB_ENV"
+          echo "PKGREL=$(sed -n 's/^pkgrel=//p' APKBUILD | head -n1)" >> "$GITHUB_ENV"
+
+      - name: Assert tag, APKBUILD, and app version agree
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          appver="$(python3 -c 'from postcast import __version__; print(__version__)')"
+          test "${GITHUB_REF_NAME#v}" = "$PKGVER"
+          test "$PKGVER" = "$appver"
+          test "$(git rev-parse HEAD)" = "$(git rev-list -n1 "$GITHUB_REF_NAME")"
+
       - name: Install pmbootstrap + build toolchain (native aarch64 via qemu-user)
         run: |
           set -euo pipefail
           python3 -m venv /tmp/pmbvenv
           source /tmp/pmbvenv/bin/activate
-          git clone -q --depth 1 \
-            https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git \
-            /tmp/pmbootstrap
+          git clone -q https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git /tmp/pmbootstrap
+          git -C /tmp/pmbootstrap checkout -q "$PMBOOTSTRAP_REF"
           pip install -q -e /tmp/pmbootstrap
           sudo apt-get update -qq
           sudo apt-get install -y -qq git python3-pip patch pkgconf openssl \
             rsync sudo qemu-user qemu-user-static binfmt-support
           echo "export PATH=/tmp/pmbvenv/bin:$PATH" >> "$GITHUB_ENV"
 
-      - name: Clone pmaports (pmbootstrap wants a real aports dir)
+      - name: Clone pmaports and stage the package under testing/
         run: |
           set -euo pipefail
-          git clone -q --depth 1 https://gitlab.postmarketos.org/postmarketOS/pmaports.git /tmp/pmaports
-           mkdir -p /tmp/pmaports/main/postcast
-           cp APKBUILD /tmp/pmaports/main/postcast/APKBUILD
-
-      - name: Set up ssh/gnupg for apk signing
-        run: |
-          mkdir -p ~/.ssh ~/.gnupg
-          chmod 700 ~/.ssh ~/.gnupg
+          git clone -q https://gitlab.postmarketos.org/postmarketOS/pmaports.git /tmp/pmaports
+          git -C /tmp/pmaports checkout -q "$PMAPORTS_REF"
+          mkdir -p /tmp/pmaports/testing/postcast
+          cp APKBUILD /tmp/pmaports/testing/postcast/APKBUILD
 
       - name: Run tests and package checks
         run: |
           set -euo pipefail
-          python3 -m pip install -q feedparser
+          python3 -m pip install -q "feedparser==6.*"
           python3 -m unittest discover -s tests -v
           python3 -m compileall -q postcast
 
@@ -68,8 +83,17 @@ jobs:
         run: |
           set -euo pipefail
           source /tmp/pmbvenv/bin/activate
-           cd /tmp/pmaports/main/postcast
+          cd /tmp/pmaports/testing/postcast
           pmbootstrap -p /tmp/pmaports -w /tmp/pmbwork checksum postcast
+          # A committed (non-placeholder) checksum must match what checksum
+          # just produced; regeneration must never silently repair drift.
+          if ! grep -q '^PLACEHOLDER' APKBUILD; then
+            if ! diff -q APKBUILD "$GITHUB_WORKSPACE/APKBUILD"; then
+              echo "ERROR: pmbootstrap checksum changed APKBUILD; committed sha512sums are stale" >&2
+              diff -u "$GITHUB_WORKSPACE/APKBUILD" APKBUILD || true
+              exit 1
+            fi
+          fi
           if ! pmbootstrap -p /tmp/pmaports -w /tmp/pmbwork build --arch aarch64 --force postcast; then
             echo "===== pmbootstrap build log ====="
             pmbootstrap -p /tmp/pmaports -w /tmp/pmbwork log || true
@@ -80,14 +104,30 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: postcast-apk
-          path: |
-            /tmp/pmbwork/packages/**/*.apk
+          path: /tmp/pmbwork/packages/**/postcast-${{ env.PKGVER }}-r${{ env.PKGREL }}.apk
+
+      - name: Prepare release notes and checksums
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          awk -v ver="$version" '
+            $0 == "## [" ver "]" { capture = 1; next }
+            /^## \[/ { capture = 0 }
+            capture { print }
+          ' CHANGELOG.md | sed -e 's/^### /## /' > release-notes.md
+          test -s release-notes.md
+          (cd /tmp/pmbwork/packages && find . -name "postcast-${PKGVER}-r${PKGREL}.apk" -exec sha256sum {} +) > SHA256SUMS
+          cat release-notes.md
 
       - name: Create GitHub release with the apk
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: Postcast v0.2.5
-          tag_name: v0.2.5
-          files: /tmp/pmbwork/packages/**/*.apk
+          name: Postcast ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: |
+            /tmp/pmbwork/packages/**/postcast-${{ env.PKGVER }}-r${{ env.PKGREL }}.apk
+            SHA256SUMS
           draft: true

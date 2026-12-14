@@ -4,6 +4,7 @@ gi.require_version("Adw", "1")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gtk, GLib, Pango
 
+from ..config import safe_unlink
 from .episode_row import EpisodeRow
 
 
@@ -27,6 +28,12 @@ class PodcastPage(Adw.NavigationPage):
 
         refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic")
         refresh_btn.set_tooltip_text("Refresh feed")
+        try:
+            refresh_btn.update_property(
+                [Gtk.AccessibleProperty.LABEL], ["Refresh feed"]
+            )
+        except (AttributeError, TypeError):
+            pass
         refresh_btn.connect("clicked", lambda *_: window.refresh_feed(self.podcast_id))
         header.pack_end(refresh_btn)
 
@@ -68,7 +75,9 @@ class PodcastPage(Adw.NavigationPage):
         box.append(self._art)
 
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        title = Gtk.Label(label=self.podcast.title if self.podcast else "")
+        title = Gtk.Label(
+            label=self.podcast.title if self.podcast else "Podcast not found"
+        )
         title.set_wrap(True)
         title.set_xalign(0)
         title.add_css_class("title-1")
@@ -80,11 +89,14 @@ class PodcastPage(Adw.NavigationPage):
 
         desc = Gtk.Label(label=self.podcast.description if self.podcast else "")
         desc.set_wrap(True)
+        desc.set_lines(3)
+        desc.set_ellipsize(Pango.EllipsizeMode.END)
         desc.set_xalign(0)
         desc.set_selectable(False)
 
         unsub_btn = Gtk.Button(label="Unsubscribe")
         unsub_btn.add_css_class("destructive-action")
+        unsub_btn.set_visible(self.podcast is not None)
         unsub_btn.connect("clicked", self._on_unsubscribe)
 
         text.append(title)
@@ -127,6 +139,11 @@ class PodcastPage(Adw.NavigationPage):
                 status.set_icon_name("dialog-error-symbolic")
                 status.set_title("Could not load episodes")
                 status.set_description("Try refreshing this podcast again.")
+                retry_btn = Gtk.Button(label="Retry")
+                retry_btn.add_css_class("suggested-action")
+                retry_btn.set_size_request(-1, 48)
+                retry_btn.connect("clicked", lambda *_: self.rebuild())
+                status.set_child(retry_btn)
                 self._listbox.append(status)
                 return
             self._render_page(episodes, generation)
@@ -149,6 +166,13 @@ class PodcastPage(Adw.NavigationPage):
                 "This feed has no episodes, or they may not be loaded yet. "
                 "Pull to refresh."
             )
+            retry_btn = Gtk.Button(label="Retry")
+            retry_btn.add_css_class("suggested-action")
+            retry_btn.set_size_request(-1, 48)
+            retry_btn.connect(
+                "clicked", lambda *_: self.window.refresh_feed(self.podcast_id)
+            )
+            status.set_child(retry_btn)
             self._listbox.append(status)
             return
 
@@ -205,11 +229,23 @@ class PodcastPage(Adw.NavigationPage):
 
     # ---------- actions ----------
     def _on_unsubscribe(self, *args):
-        dialog = Adw.AlertDialog.new(
-            "Unsubscribe?",
-            "This will remove the podcast and its episode history "
-            "from your library.",
+        if self.podcast is None:
+            return
+        downloaded_count = sum(
+            1
+            for ep in self.app.db.episodes_with_downloads()
+            if ep.podcast_id == self.podcast_id
         )
+        body = (
+            "This will remove the podcast and its episode history "
+            "from your library."
+        )
+        if downloaded_count:
+            body += (
+                f" It will also delete {downloaded_count} downloaded "
+                f"episode{'s' if downloaded_count != 1 else ''} from this device."
+            )
+        dialog = Adw.AlertDialog.new("Unsubscribe?", body)
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("remove", "Unsubscribe")
         dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
@@ -217,7 +253,16 @@ class PodcastPage(Adw.NavigationPage):
 
         def on_response(dlg, resp):
             if resp == "remove":
+                paths = self.app.db.podcast_download_paths(self.podcast_id)
+                manager = getattr(self.app, "_downloads", None)
+                if manager is not None:
+                    for ep in self.app.db.episodes(self.podcast_id):
+                        if manager.is_queued_or_active(ep.id):
+                            manager.cancel(ep.id)
                 self.app.db.delete_podcast(self.podcast_id)
+                for path in paths:
+                    if path:
+                        safe_unlink(path, allowed_root=self.app._download_dir())
                 self.app.refresh_library()
                 self.window.toast("Unsubscribed.")
                 self.window.nav.pop()

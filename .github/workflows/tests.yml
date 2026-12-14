@@ -1,0 +1,47 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies + validators
+        run: |
+          set -euo pipefail
+          python3 -m pip install -q "feedparser==6.*"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq desktop-file-utils appstream
+
+      - name: Check version consistency
+        run: |
+          set -euo pipefail
+          pkgver="$(sed -n 's/^pkgver=//p' APKBUILD | head -n1)"
+          appver="$(python3 -c 'from postcast import __version__; print(__version__)')"
+          test -n "$pkgver"
+          test "$pkgver" = "$appver"
+          grep -q "<release version=\"$pkgver\"" data/io.postcast.Postcast.metainfo.xml
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Byte-compile sources
+        run: python3 -m compileall -q postcast tests
+
+      - name: Validate desktop entry and AppStream metadata
+        run: |
+          set -euo pipefail
+          desktop-file-validate data/io.postcast.Postcast.desktop
+          appstreamcli validate --strict --no-net data/io.postcast.Postcast.metainfo.xml
